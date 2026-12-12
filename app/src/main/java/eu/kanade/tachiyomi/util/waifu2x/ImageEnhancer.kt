@@ -2,6 +2,7 @@
 
 package eu.kanade.tachiyomi.util.waifu2x
 
+import eu.kanade.tachiyomi.util.image.FastRestoration
 import android.content.Context
 import android.os.SystemClock
 import coil3.SingletonImageLoader
@@ -635,7 +636,7 @@ object ImageEnhancer {
             }
             req.diagnostic?.record(DiagnosticStage.INPUT)
             if (req.generation != generation.get() || req.cancelled.get()) return
-            Waifu2x.prepareProcessing()
+            if (req.configHash != FastRestoration.CACHE_KEY) Waifu2x.prepareProcessing()
             if (req.cancelled.get()) return
             val request = ImageRequest.Builder(req.context)
                 .data(data)
@@ -662,7 +663,7 @@ object ImageEnhancer {
             synchronized(this) {
                 if (activeRequest === req) activeJob = job
                 if (req.generation != generation.get() || req.cancelled.get()) {
-                    Waifu2x.abortProcessing()
+                    if (req.configHash != FastRestoration.CACHE_KEY) Waifu2x.abortProcessing()
                     job.cancel(CancellationException("Image enhancement request became obsolete"))
                 }
             }
@@ -762,6 +763,7 @@ object ImageEnhancer {
     }
 
     private fun updatePerformanceSettings() {
+        if (preferences.fastRestoration()) return
         val sleepMs = when (preferences.realCuganPerformanceMode().get()) {
             0 -> 0
             1 -> 5
@@ -806,7 +808,7 @@ object ImageEnhancer {
         logcat(LogPriority.DEBUG) {
             "ImageEnhancer: Preempting active page $activePageIndex/$activePageVariant ($reason)"
         }
-        Waifu2x.abortProcessing()
+        if (request.configHash != FastRestoration.CACHE_KEY) Waifu2x.abortProcessing()
         activeJob?.cancel(CancellationException("Image enhancement preempted: $reason"))
     }
 }

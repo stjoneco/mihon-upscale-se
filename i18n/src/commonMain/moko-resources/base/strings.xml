@@ -1228,6 +1228,7 @@
     <string name="browse_jump_to_page">Jump to page</string>
     <string name="browse_page_number_label">Page number</string>
     <string name="reader_image_enhancement">Image enhancement</string>
+    <string name="reader_se_fast">Fast Restoration (SE)</string>
     <string name="reader_retry_enhancement">Retry enhancement</string>
     <string name="reader_se_profile">Redmi Pad SE</string>
     <string name="reader_se_off">Profile off</string>

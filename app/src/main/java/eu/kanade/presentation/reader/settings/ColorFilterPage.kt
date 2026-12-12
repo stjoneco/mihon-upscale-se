@@ -33,6 +33,7 @@ import eu.kanade.tachiyomi.util.mediatek.MediaTekNpu
 import eu.kanade.tachiyomi.util.npu.NpuModelStatus
 import eu.kanade.tachiyomi.util.qnn.QnnModelContexts
 import eu.kanade.tachiyomi.util.waifu2x.Waifu2x
+import eu.kanade.tachiyomi.util.image.FastRestoration
 import eu.kanade.tachiyomi.util.waifu2x.SeProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -160,16 +161,22 @@ internal fun ColumnScope.ColorFilterPage(viewModel: ReaderSettingsViewModel) {
     )
     EnhancementDiagnosticsSettings(viewModel.preferences)
     val seMode by viewModel.preferences.seProfileMode().collectAsState()
+    val fastMode = FastRestoration.available && seMode == FastRestoration.PROFILE_MODE
     if (realCuganEnabled) {
         SettingsChipRow(MR.strings.reader_se_profile) {
-            listOf(MR.strings.reader_se_off, MR.strings.reader_se_automatic, MR.strings.reader_se_restore)
-                .forEachIndexed { index, label ->
-                    FilterChip(
-                        selected = seMode == index,
-                        onClick = { viewModel.preferences.seProfileMode().set(index) },
-                        label = { Text(stringResource(label)) },
-                    )
-                }
+            val labels = buildList {
+                add(MR.strings.reader_se_off)
+                add(MR.strings.reader_se_automatic)
+                add(MR.strings.reader_se_restore)
+                if (FastRestoration.available) add(MR.strings.reader_se_fast)
+            }
+            labels.forEachIndexed { index, label ->
+                FilterChip(
+                    selected = seMode == index,
+                    onClick = { viewModel.preferences.seProfileMode().set(index) },
+                    label = { Text(stringResource(label)) },
+                )
+            }
         }
     }
     if (realCuganEnabled && seMode in 1..2) {
@@ -189,7 +196,13 @@ internal fun ColumnScope.ColorFilterPage(viewModel: ReaderSettingsViewModel) {
             pref = viewModel.preferences.realCuganShowStatus(),
         )
     }
-    if (realCuganEnabled && seMode !in 1..2) {
+    if (realCuganEnabled && fastMode) {
+        CheckboxItem(
+            label = stringResource(MR.strings.reader_show_processing_status),
+            pref = viewModel.preferences.realCuganShowStatus(),
+        )
+    }
+    if (realCuganEnabled && seMode !in 1..2 && !fastMode) {
         val realCuganModel by viewModel.preferences.realCuganModel().collectAsState()
         val realEsrganStyle by viewModel.preferences.realEsrganStyle().collectAsState()
         val realCuganNoiseLevel by viewModel.preferences.realCuganNoiseLevel().collectAsState()

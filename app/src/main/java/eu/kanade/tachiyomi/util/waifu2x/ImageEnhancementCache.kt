@@ -654,6 +654,7 @@ object ImageEnhancementCache {
         getConfigHash(preferences, viewport, preferences.seProfile())
 
     internal fun getConfigHash(preferences: ReaderPreferences, viewport: SeViewport?, profile: SeProfile?): String {
+        if (preferences.fastRestoration()) return eu.kanade.tachiyomi.util.image.FastRestoration.CACHE_KEY
         if (profile != null) {
             return profile.cacheKey(
                 getConfigHash(

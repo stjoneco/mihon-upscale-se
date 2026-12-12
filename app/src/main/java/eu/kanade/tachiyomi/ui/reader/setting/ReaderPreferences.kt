@@ -9,6 +9,7 @@ import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import eu.kanade.tachiyomi.util.waifu2x.Waifu2x
+import eu.kanade.tachiyomi.util.image.FastRestoration
 import eu.kanade.tachiyomi.util.waifu2x.SeProfile
 import tachiyomi.core.common.preference.Preference
 import tachiyomi.core.common.preference.PreferenceStore
@@ -149,6 +150,9 @@ class ReaderPreferences(
     fun realCuganEnabled() = preferenceStore.getBoolean("pref_realcugan_enabled", false)
 
     fun seProfileMode() = preferenceStore.getInt("pref_se_profile_mode", 0)
+
+    internal fun fastRestoration() =
+        FastRestoration.available && seProfileMode().get() == FastRestoration.PROFILE_MODE
 
     fun sePixelLimit() = preferenceStore.getInt("pref_se_profile_megapixels", SeProfile.DEFAULT_MEGAPIXELS)
 

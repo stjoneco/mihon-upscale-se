@@ -4,6 +4,8 @@ package eu.kanade.tachiyomi.data.coil
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Build
+import android.os.PowerManager
 import coil3.ImageLoader
 import coil3.asImage
 import coil3.decode.DecodeResult
@@ -14,6 +16,7 @@ import coil3.fetch.SourceFetchResult
 import coil3.request.Options
 import coil3.request.bitmapConfig
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
+import eu.kanade.tachiyomi.util.image.FastRestoration
 import eu.kanade.tachiyomi.util.image.ImageFilter
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancementCache
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
@@ -31,6 +34,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import logcat.LogPriority
 import okio.BufferedSource
+import okio.ByteString.Companion.decodeHex
 import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import uy.kohesive.injekt.Injekt
@@ -53,6 +57,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
         val profile = settings?.seProfile()
         val viewport = options.enhancementViewport
         val requestConfig = settings?.let { ImageEnhancementCache.getConfigHash(it, viewport, profile) }
+        val fast = requestConfig == FastRestoration.CACHE_KEY
         val staleConfig = options.enhancementConfig?.let { it != requestConfig } ?: false
         if (staleConfig) {
             diagnostic?.record(DiagnosticStage.STALE, "configuration_changed")
@@ -75,9 +80,21 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
 
         diagnostic?.record(DiagnosticStage.DECODE_STARTED)
         return resources.source().use { source ->
+            // The enhancement bridge normalizes native decodes to RGBA with alpha.
+            // Use the platform JPEG decoder for this SDR-only restoration path.
+            val fastJpeg = fast && source.rangeEquals(0, JPEG_HEADER)
+            val fastFormatLimit = if (fast && !fastJpeg) "fast_unsupported_format" else null
             var bitmap: Bitmap? = null
             var profileDecision: SeResolutionPolicy.Decision? = null
+            var fastLimit: String? = fastFormatLimit
             fun sampleForProfile(width: Int, height: Int): Int? {
+                if (fast && !staleConfig && !cacheReadFailed && settings.realCuganEnabled().get()) {
+                    fastLimit = fastFormatLimit ?: FastRestoration.limitReason(
+                        width, height, GLUtil.SAFE_TEXTURE_LIMIT, Runtime.getRuntime().maxMemory(),
+                    )
+                    diagnostic?.record(DiagnosticStage.RESOLUTION, fastLimit ?: "fast_native_size", width, height)
+                    return if (fastLimit == null) 1 else Integer.highestOneBit(maxOf(width, height) / 256).coerceAtLeast(1)
+                }
                 if (profile == null || staleConfig || cacheReadFailed || settings.realCuganEnabled().get() != true) return null
                 val decision = SeResolutionPolicy.decide(
                     SeResolutionPolicy.Size(width, height),
@@ -113,7 +130,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                         .getOrDefault(false)
 
                 // 1. Attempt decoding with native ImageDecoder (for AVIF/JXL/HEIF)
-                bitmap = decodeSemaphore.withPermit {
+                bitmap = if (fastJpeg) null else decodeSemaphore.withPermit {
                     val nativeDecoder = try {
                         // Keep the original unread so a failed native decode can use BitmapFactory.
                         ImageDecoder.open(source.peek().inputStream())
@@ -181,7 +198,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
 
                             val decodeOps = BitmapFactory.Options().apply {
                                 inSampleSize = sampleSize
-                                inPreferredConfig = if (options.bitmapConfig == Bitmap.Config.HARDWARE) {
+                                inPreferredConfig = if (fastJpeg || options.bitmapConfig == Bitmap.Config.HARDWARE) {
                                     Bitmap.Config.ARGB_8888 // Decode to software first
                                 } else {
                                     options.bitmapConfig
@@ -206,8 +223,16 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                         "sampleSize=$sampleSize, sourceResolution=$decodeAtSourceResolution"
                 }
 
-                // --- Enhancement Integration ---
-                if (settings != null && requestConfig != null && !staleConfig && !cacheReadFailed) {
+                if (fast) {
+                    if (!staleConfig && !cacheReadFailed) {
+                        when {
+                            !settings.realCuganEnabled().get() ->
+                                attempt?.finish(EnhancementOutcome.CANCELLED, "enhancement_disabled")
+                            options.mangaId != -1L && options.chapterId != -1L && options.pageIndex >= 0 ->
+                                restoreFast(bitmap, fastLimit)
+                        }
+                    }
+                } else if (settings != null && requestConfig != null && !staleConfig && !cacheReadFailed) {
                     val preferences = settings
                     if (preferences.realCuganEnabled().get()) {
                         val mangaId = options.mangaId
@@ -716,6 +741,62 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
         }
     }
 
+    private suspend fun restoreFast(source: Bitmap, limit: String?) {
+        val diagnostic = options.diagnosticTrace?.configured(FastRestoration.CACHE_KEY)
+        val attempt = options.enhancementAttempt
+        currentCoroutineContext().ensureActive()
+        diagnostic?.record(DiagnosticStage.CONFIGURATION, "model=Fast Restoration (SE);strength=light;scale=1")
+        val context = Injekt.get<android.app.Application>()
+        val hot = Build.VERSION.SDK_INT >= 29 &&
+            context.getSystemService(PowerManager::class.java).currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+        val reason = limit ?: when {
+            !FastRestoration.supports(source) -> "fast_color_or_alpha"
+            hot -> "fast_thermal_pressure"
+            else -> null
+        }
+        if (reason != null) {
+            val outcome = when (reason) {
+                "fast_memory_budget" -> EnhancementOutcome.MEMORY_PRESSURE
+                "fast_thermal_pressure" -> EnhancementOutcome.UNKNOWN
+                else -> EnhancementOutcome.DELIBERATE_SKIP
+            }
+            diagnostic?.record(if (outcome.persist) DiagnosticStage.SKIPPED else DiagnosticStage.FAILED, reason)
+            attempt?.finish(outcome, reason)
+            return
+        }
+        diagnostic?.record(DiagnosticStage.ELIGIBLE)
+        diagnostic?.record(DiagnosticStage.PREPARED, width = source.width, height = source.height)
+        diagnostic?.record(DiagnosticStage.ENGINE, "CPU fast")
+        val timing = diagnostic?.let { trace ->
+            { pass: String, nanos: Long -> trace.record(DiagnosticStage.FAST_PASS, "$pass;us=${nanos / 1_000}") }
+        }
+        diagnostic?.record(DiagnosticStage.PREPARE_STARTED, "fast_native_size")
+        val result = FastRestoration.apply(source, timing = timing)
+        if (result == null) {
+            diagnostic?.record(DiagnosticStage.SKIPPED, "fast_no_change")
+            attempt?.finish(EnhancementOutcome.DELIBERATE_SKIP, "fast_no_change")
+            return
+        }
+        var owned = true
+        try {
+            currentCoroutineContext().ensureActive()
+            diagnostic?.record(DiagnosticStage.PROCESSED, width = result.width, height = result.height)
+            diagnostic?.record(DiagnosticStage.POSTPROCESSED, width = result.width, height = result.height)
+            ImageEnhancer.updateProcessingPhase(
+                options.mangaId, options.chapterId, options.pageIndex, options.pageVariant,
+                ImageEnhancer.ProcessingPhase.SAVING,
+            )
+            // The writer owns result from this call, even if the handoff is cancelled.
+            owned = false
+            ImageEnhancementCache.enqueueSaveToCache(
+                options.mangaId, options.chapterId, options.pageIndex, FastRestoration.CACHE_KEY,
+                result, options.pageVariant, diagnostic, attempt,
+            )
+        } finally {
+            if (owned) result.recycle()
+        }
+    }
+
     private fun decodeCachedEnhancedImage(configHash: String, onFailure: (EnhancementOutcome) -> Unit): Bitmap? {
         if (!options.enhanced) return null
 
@@ -777,6 +858,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
     }
 
     companion object {
+        private val JPEG_HEADER = "ffd8ff".decodeHex()
         private val decodeSemaphore = Semaphore(1)
     }
 }
