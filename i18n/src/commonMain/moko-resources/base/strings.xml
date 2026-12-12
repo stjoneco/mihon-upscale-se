@@ -44,7 +44,7 @@
     <string name="local_browser_directory_error">Cannot access this directory. It may have moved, or its access permission may have expired. Select the directory again in settings.</string>
     <string name="local_browser_directory_timeout">The directory took too long to respond. Try refreshing or going back.</string>
     <string name="local_browser_open_error">Cannot open this comic. Check that the file is readable and contains supported images.</string>
-    <string name="app_name" translatable="false">Mihon Upscale</string>
+    <string name="app_name" translatable="false">Mihon Upscale SE</string>
 
     <!-- Generic strings -->
     <string name="on">On</string>

@@ -44,10 +44,6 @@ val localProperties = Properties().apply {
 
 val bundledNcnnSdkDir = layout.settingsDirectory.dir("third_party/ncnn-20260113-android-vulkan").asFile
 
-// AGP cannot shrink resources for an App Bundle when ABI split APKs are enabled.
-// Bundles already contain ABI-specific native libraries, so disable APK splits only for bundle tasks.
-val isBundleBuild = gradle.startParameter.taskNames.any { it.contains("bundle", ignoreCase = true) }
-
 val ncnnSdkDir = providers.gradleProperty("ncnnSdkDir").orNull
     ?: localProperties.getProperty("ncnn.sdk.dir")
     ?: System.getenv("NCNN_SDK_DIR")
@@ -163,7 +159,11 @@ android {
     namespace = "eu.kanade.tachiyomi"
 
     defaultConfig {
-        applicationId = "app.mihon.upscale"
+        applicationId = "app.mihon.upscale.se"
+
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
 
         versionCode = 60
         versionName = "1.3.24"
@@ -188,9 +188,7 @@ android {
                 if (!ncnnSdkDir.isNullOrBlank()) {
                     arguments += "-DNCNN_SDK_DIR=$ncnnSdkDir"
                 }
-                if (qnnSdkRoot != null) {
-                    arguments += "-DQNN_SDK_DIR=${qnnSdkRoot.absolutePath}"
-                }
+                arguments += "-DQNN_SDK_DIR=${qnnSdkRoot?.absolutePath.orEmpty()}"
             }
         }
     }
@@ -278,15 +276,6 @@ android {
         }
         if (stageQnnDlcRuntime != null) {
             getByName("main").jniLibs.directories.add(generatedQnnJniLibsDir.get().asFile.path)
-        }
-    }
-
-    splits {
-        abi {
-            isEnable = !isBundleBuild
-            isUniversalApk = !isBundleBuild
-            reset()
-            include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
         }
     }
 
