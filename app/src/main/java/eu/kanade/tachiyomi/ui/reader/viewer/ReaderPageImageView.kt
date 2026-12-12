@@ -63,6 +63,9 @@ import eu.kanade.tachiyomi.util.system.animatorDurationScale
 import eu.kanade.tachiyomi.util.view.isVisibleOnScreen
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancementCache
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
+import eu.kanade.tachiyomi.util.waifu2x.DiagnosticStage
+import eu.kanade.tachiyomi.util.waifu2x.DiagnosticTrace
+import eu.kanade.tachiyomi.util.waifu2x.EnhancementDiagnostics
 import eu.kanade.tachiyomi.util.waifu2x.Waifu2x
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -150,7 +153,60 @@ open class ReaderPageImageView @JvmOverloads constructor(
 
     override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
         if (bookPageTurn != null && isEnhancementStatusView(child)) return true
-        return super.drawChild(canvas, child, drawingTime)
+        val drawn = super.drawChild(canvas, child, drawingTime)
+        if (EnhancementDiagnostics.isRunning && child === pageView) observeDiagnosticDraw(child)
+        return drawn
+    }
+
+    protected open val diagnosticCanAttributePage: Boolean get() = true
+    private var diagnosticDrawnFor: String? = null
+    private var diagnosticEnhanced = false
+    private var diagnosticPendingSwapConfig: String? = null
+    private var diagnosticUnknown = false
+    private var diagnosticDisplayConfig: String? = null
+
+    private fun diagnosticTrace(): DiagnosticTrace? {
+        if (!EnhancementDiagnostics.isRunning) return null
+        return EnhancementDiagnostics.trace(
+            readerPage?.chapter?.chapter?.mangaId ?: mangaId,
+            readerPage?.chapter?.chapter?.id ?: chapterId,
+            readerPage?.index ?: pageIndex,
+            enhancementVariant(),
+        )
+    }
+
+    private fun observeDiagnosticDraw(child: View) {
+        val session = EnhancementDiagnostics.sessionId ?: return
+        if (diagnosticDrawnFor == session || !hasDisplayedImage || bookPageTurn != null || processedSwapView != null ||
+            enhancedOverlay.isVisible || child.alpha != 1f || !hasWindowFocus() || !child.isVisibleOnScreen()
+        ) return
+        val ready = when (child) {
+            is SubsamplingScaleImageView -> child.isImageLoaded
+            is WebtoonStripImageView -> child.hasDrawnStrips
+            is ImageView -> child.drawable != null
+            else -> false
+        }
+        if (!ready) return
+        val trace = diagnosticTrace() ?: return
+        if (diagnosticEnhanced) diagnosticDisplayConfig?.let(trace::configured)
+        diagnosticDrawnFor = session
+        if (!diagnosticCanAttributePage || diagnosticUnknown) {
+            trace.record(DiagnosticStage.UNKNOWN, "display_attribution_unavailable", child.width, child.height)
+        } else {
+            if (!realCuganEnabled) trace.record(DiagnosticStage.DISABLED)
+            trace.record(
+                if (diagnosticEnhanced) DiagnosticStage.ENHANCED_DRAWN else DiagnosticStage.ORIGINAL_DRAWN,
+                if (isWebtoon) "webtoon" else "pager", child.width, child.height,
+            )
+        }
+    }
+
+    private fun resetDiagnosticDisplay(enhanced: Boolean = false) {
+        diagnosticDrawnFor = null
+        diagnosticEnhanced = enhanced
+        diagnosticPendingSwapConfig = null
+        diagnosticUnknown = false
+        diagnosticDisplayConfig = null
     }
 
     override fun draw(canvas: Canvas) {
@@ -379,6 +435,10 @@ open class ReaderPageImageView @JvmOverloads constructor(
 
     @CallSuper
     open fun onImageLoadError(error: Throwable?) {
+        diagnosticTrace()?.record(
+            DiagnosticStage.FAILED,
+            if (currentCachedFile != null || diagnosticEnhanced) "visual_replacement_load" else "original_view_load",
+        )
         if (recoverEnhancedCacheLoad(error)) return
         onImageLoadError?.invoke(error)
 
@@ -404,6 +464,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
         val revision = imageRevision
         val retryEnhancement = enhancedRecoveryCount++ == 0
         currentCachedFile = null
+        diagnosticUnknown = true
         currentLoadedUri = null
         processingJob?.cancel()
         clearProcessedSwapView()
@@ -428,6 +489,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
                     return@withUIContext
                 }
                 prepareNonAnimatedImageView()
+                resetDiagnosticDisplay()
                 setNonAnimatedImage(original, displayConfig, originalStreamFn, allowEnhancement = retryEnhancement)
                 if (!retryEnhancement) updateStatus(context.stringResource(MR.strings.reader_status_raw))
             }
@@ -522,6 +584,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
         outgoingView?.clipBounds = null
         processedSwapView = null
         outgoingProcessedView = null
+        diagnosticPendingSwapConfig = null
     }
 
     private fun completeProcessedSwapTransition(notifyLoaded: Boolean) {
@@ -536,6 +599,12 @@ open class ReaderPageImageView @JvmOverloads constructor(
         swapView.alpha = 1f
         swapView.clipBounds = null
         pageView = swapView
+        diagnosticPendingSwapConfig?.let {
+            diagnosticEnhanced = true
+            diagnosticDisplayConfig = it
+            diagnosticDrawnFor = null
+            diagnosticPendingSwapConfig = null
+        }
 
         outgoingProcessedView?.let { outgoingView ->
             if (outgoingView !== swapView) {
@@ -699,6 +768,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
         val cachedConfig = file.name.substringAfter('_').removeSuffix(".webp")
         val currentConfig = currentEnhancementConfigHash()
         if (!realCuganEnabled || (cachedConfig != currentConfig && !cachedConfig.startsWith("${currentConfig}_"))) {
+            diagnosticTrace()?.record(DiagnosticStage.STALE, "disabled_or_configuration_changed")
             transformedSource.close()
             return
         }
@@ -728,8 +798,12 @@ open class ReaderPageImageView @JvmOverloads constructor(
                     transformedSource.close()
                     return
                 },
+                enhancedConfig = currentConfig,
             )
+            diagnosticTrace()?.configured(currentConfig)?.record(DiagnosticStage.ASSIGNED, "webtoon_strips_requested")
         } else if (activeView != null) {
+            diagnosticPendingSwapConfig = currentConfig
+            diagnosticTrace()?.configured(currentConfig)?.record(DiagnosticStage.ASSIGNED, "pager_swap_requested")
             animateProcessedSwap(activeView, config) {
                 setImageWithCurrentCrop(
                     ImageSource.inputStream(transformedSource.inputStream()),
@@ -744,6 +818,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
             }
 
             if (previewBitmap != null) {
+                diagnosticUnknown = true
+                diagnosticTrace()?.record(DiagnosticStage.ASSIGNED, "fallback_overlay")
                 enhancedOverlay.scaleType = ImageView.ScaleType.FIT_CENTER
                 enhancedOverlay.bringToFront()
                 enhancedOverlay.setImageBitmap(previewBitmap)
@@ -754,6 +830,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
                 isSettingProcessedImage = true
                 pageView?.alpha = 0f
             } else {
+                diagnosticTrace()?.record(DiagnosticStage.FAILED, "replacement_preview_decode")
                 pageView?.alpha = 1f
                 enhancedOverlay.animate().cancel()
                 enhancedOverlay.setImageBitmap(null)
@@ -995,6 +1072,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     fun setImage(drawable: Drawable, config: Config) {
+        resetDiagnosticDisplay()
         imageRevision++
         hasDisplayedImage = false
         pendingInitialEnhancement = null
@@ -1012,7 +1090,22 @@ open class ReaderPageImageView @JvmOverloads constructor(
         }
     }
 
-    fun setImage(source: BufferedSource, isAnimated: Boolean, config: Config, streamFn: (() -> java.io.InputStream)? = null) {
+    fun setImage(
+        source: BufferedSource,
+        isAnimated: Boolean,
+        config: Config,
+        streamFn: (() -> java.io.InputStream)? = null,
+        diagnosticInitialEnhanced: Boolean = false,
+        diagnosticInitialConfig: String? = null,
+    ) {
+        resetDiagnosticDisplay(diagnosticInitialEnhanced)
+        diagnosticDisplayConfig = diagnosticInitialConfig
+        if (diagnosticInitialEnhanced) {
+            diagnosticTrace()?.let { trace ->
+                diagnosticInitialConfig?.let(trace::configured)
+                trace.record(DiagnosticStage.ASSIGNED, "pager_initial")
+            }
+        }
         imageRevision++
         hasDisplayedImage = false
         pendingInitialEnhancement = null
@@ -1034,6 +1127,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     fun recycle() {
+        resetDiagnosticDisplay()
         stripRequest?.dispose()
         stripRequest = null
         imageRevision++
@@ -1229,6 +1323,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
         }
 
         if (ImageEnhancementCache.isSkipped(mId, cId, pIdx, configHash, pageVariant)) {
+            diagnosticTrace()?.record(DiagnosticStage.SKIPPED, "existing_marker")
             logcat(LogPriority.DEBUG) { "ReaderPageImageView: Page $pIdx marked as skipped, showing RAW" }
             updateStatus(context.stringResource(MR.strings.reader_status_raw))
             return
@@ -1307,6 +1402,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
                     if (shouldCheckCache) {
                         shouldCheckCache = false
                         if (ImageEnhancementCache.isSkipped(mId, cId, pIdx, configHash, pageVariant)) {
+                            EnhancementDiagnostics.trace(mId, cId, pIdx, pageVariant)
+                                ?.record(DiagnosticStage.SKIPPED, "existing_marker")
                             withUIContext { updateStatus(context.stringResource(MR.strings.reader_status_raw)) }
                             return@launchIO
                         }
@@ -1324,12 +1421,17 @@ open class ReaderPageImageView @JvmOverloads constructor(
                             logcat(LogPriority.DEBUG) {
                                 "ReaderPageImageView: Page $pIdx/$pageVariant found in cache after cache event: ${file.absolutePath}"
                             }
+                            val diagnostic = EnhancementDiagnostics.trace(mId, cId, pIdx, pageVariant)
+                                ?.configured(configHash)
+                            diagnostic?.record(DiagnosticStage.READ_STARTED, "viewer_cache")
                             val transformedSource = enhancedImageSourceFactory?.invoke(file)
                             if (transformedSource != null) {
+                                diagnostic?.record(DiagnosticStage.RECOVERED, "viewer_transformed")
                                 withUIContext {
                                     if (key.revision == imageRevision) {
                                         setProcessedSource(file, transformedSource = transformedSource)
                                     } else {
+                                        diagnostic?.record(DiagnosticStage.STALE, "viewer_revision_changed")
                                         transformedSource.close()
                                     }
                                 }
@@ -1339,15 +1441,18 @@ open class ReaderPageImageView @JvmOverloads constructor(
                             val source = ImageEnhancementCache.readCachedImage(file)
 
                             if (source != null) {
+                                diagnostic?.record(DiagnosticStage.RECOVERED, "viewer_cache")
                                 withUIContext {
                                     if (key.revision == imageRevision) {
                                         setProcessedSource(file, transformedSource = source)
                                     } else {
+                                        diagnostic?.record(DiagnosticStage.STALE, "viewer_revision_changed")
                                         source.close()
                                     }
                                 }
                                 return@launchIO
                             } else {
+                                diagnostic?.record(DiagnosticStage.FAILED, "viewer_cache_invalid_or_unreadable")
                                 healInvalidEnhancedCache(
                                     mId = mId,
                                     cId = cId,
@@ -1433,15 +1538,24 @@ open class ReaderPageImageView @JvmOverloads constructor(
         bringEnhancementStatusToFront()
     }
 
-    private fun setStripImage(data: BufferedSource, config: Config) {
+    private fun setStripImage(data: BufferedSource, config: Config, enhancedConfig: String? = null) {
         val view = pageView as? WebtoonStripImageView ?: return
-        view.onReload = { requestStrips(view, data, config, isReload = true) }
-        requestStrips(view, data, config, isReload = false)
+        view.onReload = { requestStrips(view, data, config, isReload = true, enhancedConfig = enhancedConfig) }
+        requestStrips(view, data, config, isReload = false, enhancedConfig = enhancedConfig)
     }
 
-    private fun requestStrips(view: WebtoonStripImageView, data: BufferedSource, config: Config, isReload: Boolean) {
+    private fun requestStrips(
+        view: WebtoonStripImageView,
+        data: BufferedSource,
+        config: Config,
+        isReload: Boolean,
+        enhancedConfig: String?,
+    ) {
         // A recycled view is reused for another page, where a request still running for the old one must not land
         stripRequest?.dispose()
+        val diagnostics = diagnosticTrace()
+        enhancedConfig?.let { diagnostics?.configured(it) }
+        val revision = imageRevision
         stripRequest = ImageRequest.Builder(context)
             // Peeking leaves the data whole for decoding again after the strips were freed off screen
             .data(data.peek())
@@ -1450,6 +1564,16 @@ open class ReaderPageImageView @JvmOverloads constructor(
             .target(
                 onSuccess = { result ->
                     view.setImage(result as ImageDecoder.StripsImage)
+                    if (revision == imageRevision && pageView === view) {
+                        if (diagnosticDisplayConfig != enhancedConfig) diagnosticDrawnFor = null
+                        diagnosticDisplayConfig = enhancedConfig
+                        diagnosticEnhanced = enhancedConfig != null
+                        if (diagnosticEnhanced) diagnostics?.record(
+                            DiagnosticStage.RECOVERED, "webtoon_strips_decoded", result.width, result.height,
+                        )
+                    } else {
+                        diagnostics?.record(DiagnosticStage.STALE, "strip_revision_changed")
+                    }
                     if (!isReload) {
                         view.isVisible = true
                         onImageLoaded()

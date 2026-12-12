@@ -14,6 +14,8 @@ import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.util.qnn.QnnModelContexts
+import eu.kanade.tachiyomi.util.waifu2x.DiagnosticStage
+import eu.kanade.tachiyomi.util.waifu2x.EnhancementDiagnostics
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancementCache
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
 import eu.kanade.tachiyomi.util.waifu2x.Waifu2x
@@ -47,6 +49,76 @@ class ReaderEnhancementCompletionTest {
     fun visibleOriginalIsEnhancedAndTheReaderShowsCompleted() = withReader { scenario, view, mangaId, chapterId, hash ->
         awaitLabel(scenario, view, context.stringResource(MR.strings.reader_status_processed))
         assertEnhancedCache(mangaId, chapterId, hash)
+    }
+
+    @Test
+    fun diagnosticsSeparatesOriginalDrawInferenceSaveAndEnhancedDraw() {
+        val preferences = Injekt.get<ReaderPreferences>()
+        try {
+            withReader(beforeDisplay = { _, _ ->
+                EnhancementDiagnostics.start(context, preferences, null, null)
+            }) { scenario, _, _, _, _ ->
+                awaitReader(scenario) {
+                    EnhancementDiagnostics.snapshot()?.events.orEmpty().any { it.stage == DiagnosticStage.ENHANCED_DRAWN }
+                }
+                val events = requireNotNull(EnhancementDiagnostics.snapshot()).events
+                val original = events.first { it.stage == DiagnosticStage.ORIGINAL_DRAWN }
+                val processed = events.first { it.stage == DiagnosticStage.PROCESSED }
+                val saved = events.first { it.stage == DiagnosticStage.SAVED }
+                val recovered = events.first { it.stage == DiagnosticStage.RECOVERED }
+                val drawn = events.first { it.stage == DiagnosticStage.ENHANCED_DRAWN }
+                assertTrue(listOf(original, processed, saved, recovered, drawn).zipWithNext().all { (a, b) -> a.ms <= b.ms })
+                assertTrue(listOf(original, processed, saved, recovered, drawn).all { it.page == drawn.page })
+                assertTrue(events.any { it.stage == DiagnosticStage.ENGINE && it.detail.startsWith("Vulkan") })
+            }
+        } finally {
+            EnhancementDiagnostics.clear()
+        }
+    }
+
+    @Test
+    fun diagnosticsRecordsResolutionSkipFor600By900InputWithoutClaimingInference() {
+        val preferences = Injekt.get<ReaderPreferences>()
+        try {
+            withReader(
+                beforeDisplay = { _, _ -> EnhancementDiagnostics.start(context, preferences, null, null) },
+                width = 600,
+                height = 900,
+                skipMaxWidth = 599,
+            ) { scenario, _, _, _, _ ->
+                awaitReader(scenario) {
+                    val stages = EnhancementDiagnostics.snapshot()?.events.orEmpty().map { it.stage }
+                    DiagnosticStage.ORIGINAL_DRAWN in stages && DiagnosticStage.SKIPPED in stages
+                }
+                val events = requireNotNull(EnhancementDiagnostics.snapshot()).events
+                assertTrue(events.any { it.stage == DiagnosticStage.DECODED && it.width == 600 && it.height == 900 })
+                assertTrue(events.any { it.stage == DiagnosticStage.SKIPPED && it.detail == "resolution_threshold" })
+                assertTrue(events.none { it.stage == DiagnosticStage.INFER_STARTED || it.stage == DiagnosticStage.ENHANCED_DRAWN })
+            }
+        } finally {
+            EnhancementDiagnostics.clear()
+        }
+    }
+
+    @Test
+    fun diagnosticsRecordsIncompatibleBackendAndKeepsTheOriginal() {
+        val preferences = Injekt.get<ReaderPreferences>()
+        try {
+            withReader(
+                beforeDisplay = { _, _ -> EnhancementDiagnostics.start(context, preferences, null, null) },
+                processingBackend = Waifu2x.PROCESSING_BACKEND_QUALCOMM_NPU,
+                model = 3,
+            ) { scenario, _, _, _, _ ->
+                awaitReader(scenario) {
+                    EnhancementDiagnostics.snapshot()?.events.orEmpty().any { it.detail == "backend_model_incompatible" }
+                }
+                val events = requireNotNull(EnhancementDiagnostics.snapshot()).events
+                assertTrue(events.any { it.stage == DiagnosticStage.ORIGINAL_DRAWN })
+                assertTrue(events.none { it.stage == DiagnosticStage.INFER_STARTED || it.stage == DiagnosticStage.ENHANCED_DRAWN })
+            }
+        } finally {
+            EnhancementDiagnostics.clear()
+        }
     }
 
     @Test
@@ -126,6 +198,9 @@ class ReaderEnhancementCompletionTest {
         processingBackend: Int = Waifu2x.PROCESSING_BACKEND_VULKAN,
         model: Int = 0,
         precision: Int = 1,
+        width: Int = 48,
+        height: Int = 64,
+        skipMaxWidth: Int = 0,
         verify: (ActivityScenario<MainActivity>, ReaderPageImageView, Long, Long, String) -> Unit,
     ) {
         val preferences = Injekt.get<ReaderPreferences>()
@@ -148,16 +223,16 @@ class ReaderEnhancementCompletionTest {
             set(preferences.realCuganScale(), 2)
             set(preferences.realCuganPrecision(), precision)
             set(preferences.realCuganTileSize(), 32)
-            set(preferences.realCuganSkipMaxSizeWidth(), 0)
+            set(preferences.realCuganSkipMaxSizeWidth(), skipMaxWidth)
             set(preferences.realCuganSkipMaxSizeHeight(), 0)
             set(preferences.inkFilter(), false)
             ImageEnhancementCache.init(context)
             val hash = ImageEnhancementCache.getConfigHash(preferences)
             ImageEnhancer.reset(0)
             beforeDisplay(mangaId, chapterId)
-            val bitmap = Bitmap.createBitmap(48, 64, Bitmap.Config.ARGB_8888).apply {
-                for (y in 0 until height) {
-                    for (x in 0 until width) setPixel(x, y, Color.rgb(40 + x * 3, 50 + y * 2, 90 + x))
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+                for (y in 0 until this.height) {
+                    for (x in 0 until this.width) setPixel(x, y, Color.rgb(40 + (x % 60) * 3, 50 + (y % 80) * 2, 90 + x % 60))
                 }
             }
             val bytes = try {

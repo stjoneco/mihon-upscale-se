@@ -38,6 +38,8 @@ import eu.kanade.tachiyomi.util.system.dpToPx
 import eu.kanade.tachiyomi.util.system.isNightMode
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancementCache
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
+import eu.kanade.tachiyomi.util.waifu2x.DiagnosticStage
+import eu.kanade.tachiyomi.util.waifu2x.EnhancementDiagnostics
 import eu.kanade.tachiyomi.widget.ViewPagerAdapter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -86,7 +88,11 @@ class PagerPageHolder(
         val isAnimated: Boolean,
         val background: Drawable?,
         val splitPages: Set<ReaderPage>,
+        val enhanced: Boolean,
+        val diagnosticConfig: String?,
     )
+
+    override val diagnosticCanAttributePage get() = extraPage == null
 
     /**
      * Item that identifies this view. Needed by the adapter to not recreate views.
@@ -322,6 +328,8 @@ class PagerPageHolder(
                         landscapeZoom = viewer.config.landscapeZoom,
                     ),
                     streamFn.takeUnless { usesTransformedEnhancedDisplay() },
+                    diagnosticInitialEnhanced = renderedPage.enhanced,
+                    diagnosticInitialConfig = renderedPage.diagnosticConfig,
                 )
                 revisitImage?.bringToFront()
                 if (!renderedPage.isAnimated) {
@@ -376,7 +384,28 @@ class PagerPageHolder(
 
     private fun renderPage(): RenderedPage {
         val splitPages = mutableSetOf<ReaderPage>()
-        val source = currentDisplayStream(page)?.use { s1 ->
+        var enhanced = false
+        var cacheConfiguration: String? = null
+        val observedKey = if (EnhancementDiagnostics.isRunning && extraPage == null) enhancementCacheKey(page) else null
+        val trace = observedKey?.let {
+            EnhancementDiagnostics.trace(it.mangaId, it.chapterId, it.pageIndex, it.pageVariant)?.configured(it.configHash)
+        }
+        val source = currentDisplayStream(
+            page,
+            onCacheReadStarted = trace?.let { { it.record(DiagnosticStage.READ_STARTED, "pager_initial_cache") } },
+            onCacheRead = { file, found ->
+                enhanced = found
+                if (found && observedKey != null) {
+                    val suffix = file.name.substringAfter('_').removeSuffix(".webp")
+                    if (suffix == observedKey.configHash || suffix.startsWith("${observedKey.configHash}_")) {
+                        cacheConfiguration = observedKey.configHash
+                        trace?.record(DiagnosticStage.RECOVERED, "pager_initial_cache")
+                    } else {
+                        trace?.record(DiagnosticStage.STALE, "pager_initial_configuration_changed")
+                    }
+                }
+            },
+        )?.use { s1 ->
             val primarySource = Buffer().readFrom(s1)
             if (extraPage != null) {
                 currentDisplayStream(extraPage!!)?.use { s2 ->
@@ -399,7 +428,7 @@ class PagerPageHolder(
         } else {
             null
         }
-        return RenderedPage(source, isAnimated, background, splitPages)
+        return RenderedPage(source, isAnimated, background, splitPages, enhanced, cacheConfiguration)
     }
 
     private suspend fun awaitCombinedPageLayoutIfNeeded() {
@@ -577,12 +606,21 @@ class PagerPageHolder(
         }
     }
 
-    private fun currentDisplayStream(targetPage: ReaderPage, preferredEnhancedFile: java.io.File? = null): java.io.InputStream? {
+    private fun currentDisplayStream(
+        targetPage: ReaderPage,
+        preferredEnhancedFile: java.io.File? = null,
+        onCacheReadStarted: (() -> Unit)? = null,
+        onCacheRead: ((java.io.File, Boolean) -> Unit)? = null,
+    ): java.io.InputStream? {
         val enhancedFile = preferredEnhancedFile ?: currentEnhancedFile(targetPage)
         return try {
             when {
-                enhancedFile != null -> ImageEnhancementCache.readCachedImage(enhancedFile)?.inputStream()
-                    ?: originalDisplayStream(targetPage)
+                enhancedFile != null -> {
+                    onCacheReadStarted?.invoke()
+                    val cached = ImageEnhancementCache.readCachedImage(enhancedFile)
+                    onCacheRead?.invoke(enhancedFile, cached != null)
+                    cached?.inputStream() ?: originalDisplayStream(targetPage)
+                }
                 shouldUseSplitDisplaySource(targetPage) && enhancementStreamFor(targetPage) != null ->
                     enhancementStreamFor(targetPage)?.invoke()
                 else -> targetPage.stream?.invoke()

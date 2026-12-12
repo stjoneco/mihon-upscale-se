@@ -95,7 +95,7 @@ object Waifu2x {
             input
         }
 
-        return nativeProcess(argbBitmap, id)
+        return nativeProcess(argbBitmap, id, null)
     }
 
     // Track current config to detect changes (excludes tileSleepMs since that doesn't require model reload)
@@ -571,29 +571,29 @@ object Waifu2x {
     // But check specific flags
     // Reuse processRealCugan for all generic ncnn models
     // But check specific flags
-    fun processRealESRGAN(input: Bitmap, id: Int = -1): Bitmap? {
+    fun processRealESRGAN(input: Bitmap, id: Int = -1, diagnostic: IntArray? = null): Bitmap? {
         if (!isRealEsrganInitialized) return null
-        return processBitmapHelper(input, id)
+        return processBitmapHelper(input, id, diagnostic)
     }
 
-    fun processNose(input: Bitmap, id: Int = -1): Bitmap? {
+    fun processNose(input: Bitmap, id: Int = -1, diagnostic: IntArray? = null): Bitmap? {
         if (!isNoseInitialized) return null
-        return processBitmapHelper(input, id)
+        return processBitmapHelper(input, id, diagnostic)
     }
 
-    fun processWaifu2x(input: Bitmap, id: Int = -1): Bitmap? {
+    fun processWaifu2x(input: Bitmap, id: Int = -1, diagnostic: IntArray? = null): Bitmap? {
         if (!isWaifu2xInitialized) return null
-        return processBitmapHelper(input, id)
+        return processBitmapHelper(input, id, diagnostic)
     }
 
-    fun processW2xEx(input: Bitmap, id: Int = -1): Bitmap? {
+    fun processW2xEx(input: Bitmap, id: Int = -1, diagnostic: IntArray? = null): Bitmap? {
         if (!isW2xExInitialized) return null
-        return processBitmapHelper(input, id)
+        return processBitmapHelper(input, id, diagnostic)
     }
 
     @Volatile var processingId: Int = -1
 
-    private fun processBitmapHelper(input: Bitmap, id: Int): Bitmap? {
+    private fun processBitmapHelper(input: Bitmap, id: Int, diagnostic: IntArray?): Bitmap? {
         if (input.isRecycled) return null
 
         val argbBitmap = if (input.config != Bitmap.Config.ARGB_8888) {
@@ -608,7 +608,7 @@ object Waifu2x {
 
         processingId = id
         try {
-            val result = nativeProcessRealCugan(argbBitmap, id)
+            val result = nativeProcessRealCugan(argbBitmap, id, diagnostic)
             return if (result === argbBitmap) null else result
         } finally {
             processingId = -1
@@ -674,9 +674,9 @@ object Waifu2x {
     /**
      * Process bitmap with Real-CUGAN.
      */
-    fun processRealCugan(input: Bitmap, id: Int = -1): Bitmap? {
+    fun processRealCugan(input: Bitmap, id: Int = -1, diagnostic: IntArray? = null): Bitmap? {
         if (!isRealCuganInitialized) return null
-        return processBitmapHelper(input, id)
+        return processBitmapHelper(input, id, diagnostic)
     }
 
     /**
@@ -1129,7 +1129,9 @@ object Waifu2x {
         fp16Arithmetic: Boolean,
         padding: Int,
     ): Boolean
-    private external fun nativeProcess(input: Bitmap, id: Int): Bitmap?
+    private external fun nativeProcess(input: Bitmap, id: Int, diagnostic: IntArray?): Bitmap?
+    internal fun diagnosticGpu(): Array<String?> = nativeDiagnosticGpu()
+    private external fun nativeDiagnosticGpu(): Array<String?>
     private external fun nativeDestroy()
     private external fun nativeAbortProcessing()
     private external fun nativeClearAbortProcessing()
@@ -1157,7 +1159,7 @@ object Waifu2x {
 
     private external fun nativeInitRealESRGAN(modelDir: String, modelScale: Int, outputScale: Int, precision: Int, fp16Arithmetic: Boolean): Boolean
     private external fun nativeInitNose(modelDir: String, precision: Int, fp16Arithmetic: Boolean): Boolean
-    private external fun nativeProcessRealCugan(input: Bitmap, id: Int): Bitmap?
+    private external fun nativeProcessRealCugan(input: Bitmap, id: Int, diagnostic: IntArray?): Bitmap?
     private external fun nativeScaleBitmap(input: Bitmap, targetWidth: Int, targetHeight: Int): Bitmap?
     private external fun nativeGetProgress(): Long
 }

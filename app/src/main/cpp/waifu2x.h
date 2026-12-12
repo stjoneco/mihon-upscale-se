@@ -33,6 +33,7 @@ public:
                   int out_stride, bool input_has_alpha,
                   std::atomic<int> *progress_ptr = nullptr) const;
   bool has_gpu_pipeline() const { return gpu_pipeline_available; }
+  const ncnn::Option &diagnostic_options() const { return net.opt; }
 
 public:
   // waifu2x parameters

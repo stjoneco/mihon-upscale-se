@@ -106,6 +106,7 @@ object ImageEnhancementCache {
         val bitmap: Bitmap,
         val pageVariant: String,
         val generation: Int,
+        val diagnostic: DiagnosticTrace?,
     )
 
     init {
@@ -115,6 +116,9 @@ object ImageEnhancementCache {
                     if (isCurrentSave(request)) {
                         val file = writeToCache(request)
                         if (file != null) {
+                            request.diagnostic?.record(
+                                DiagnosticStage.SAVED, width = request.bitmap.width, height = request.bitmap.height,
+                            )
                             _events.tryEmit(CacheEvent.Saved(request.cacheKey))
                             android.util.Log.d(
                                 "ImageEnhancementCache",
@@ -126,10 +130,14 @@ object ImageEnhancementCache {
                                 "Failed to save page ${request.pageIndex}/${request.pageVariant}",
                             )
                         }
+                    } else {
+                        request.diagnostic?.record(DiagnosticStage.STALE, "cache_generation_changed")
                     }
                 } catch (e: Exception) {
+                    request.diagnostic?.record(DiagnosticStage.FAILED, "cache_writer_exception")
                     android.util.Log.e("ImageEnhancementCache", "Cache writer failed for page ${request.pageIndex}", e)
                 } catch (e: OutOfMemoryError) {
+                    request.diagnostic?.record(DiagnosticStage.FAILED, "cache_out_of_memory")
                     // Keep draining the rendezvous channel after a failed optional encode.
                     android.util.Log.e(
                         "ImageEnhancementCache",
@@ -330,15 +338,17 @@ object ImageEnhancementCache {
     /**
      * Transfers ownership of [bitmap] to the cache pipeline, including when the request is rejected.
      */
-    suspend fun enqueueSaveToCache(
+    internal suspend fun enqueueSaveToCache(
         mangaId: Long,
         chapterId: Long,
         pageIndex: Int,
         configHash: String,
         bitmap: Bitmap,
         pageVariant: String = "",
+        diagnostic: DiagnosticTrace? = null,
     ): Boolean {
         if (cacheDir == null || !isDisplayable(bitmap)) {
+            diagnostic?.record(DiagnosticStage.FAILED, "cache_not_ready_or_invalid_bitmap")
             if (!bitmap.isRecycled) bitmap.recycle()
             return false
         }
@@ -352,6 +362,7 @@ object ImageEnhancementCache {
             bitmap = bitmap,
             pageVariant = pageVariant,
             generation = generation,
+            diagnostic = diagnostic,
         )
         if (pendingSaveKeys.putIfAbsent(request.cacheKey, request) != null) {
             if (!bitmap.isRecycled) bitmap.recycle()
@@ -386,10 +397,12 @@ object ImageEnhancementCache {
         return cacheLock.read {
             // clear() may have run after this request was dequeued.
             if (!isCurrentSave(request) || cacheDir == null) {
+                request.diagnostic?.record(DiagnosticStage.STALE, "cache_generation_changed")
                 return@read null
             }
             val bitmap = request.bitmap
             if (!isDisplayable(bitmap)) {
+                request.diagnostic?.record(DiagnosticStage.FAILED, "cache_invalid_output")
                 android.util.Log.e(
                     "ImageEnhancementCache",
                     "Refusing to cache nearly transparent enhanced image for page ${request.pageIndex}",
@@ -404,6 +417,7 @@ object ImageEnhancementCache {
                 )
                 val tempFile = File(file.parent, "${file.name}.tmp")
 
+                request.diagnostic?.record(DiagnosticStage.WRITE_STARTED)
                 val compressed = FileOutputStream(tempFile).use { out ->
                     val success = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, 90, out)
@@ -415,18 +429,29 @@ object ImageEnhancementCache {
                     success
                 }
 
-                if (!compressed || tempFile.length() == 0L || request.generation != cacheGeneration.get()) {
+                val nonEmpty = compressed && tempFile.length() != 0L
+                if (!nonEmpty || request.generation != cacheGeneration.get()) {
+                    if (nonEmpty) {
+                        request.diagnostic?.record(DiagnosticStage.STALE, "cache_generation_changed")
+                    } else {
+                        request.diagnostic?.record(DiagnosticStage.FAILED, "cache_encode")
+                    }
                     tempFile.delete()
                     return@read null
                 }
+                request.diagnostic?.record(DiagnosticStage.ENCODED)
 
                 if (tempFile.renameTo(file)) {
                     file
                 } else {
+                    request.diagnostic?.record(DiagnosticStage.FAILED, "cache_rename")
                     tempFile.delete()
                     null
                 }
             } catch (t: Throwable) {
+                request.diagnostic?.record(
+                    DiagnosticStage.FAILED, if (t is OutOfMemoryError) "cache_out_of_memory" else "cache_encode_or_write",
+                )
                 android.util.Log.e("ImageEnhancementCache", "Failed to save to cache for page ${request.pageIndex}", t)
                 null
             }

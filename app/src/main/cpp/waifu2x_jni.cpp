@@ -73,6 +73,45 @@ void force_monochrome_output(unsigned char *rgba, int width, int height,
 
 }  // namespace
 
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_eu_kanade_tachiyomi_util_waifu2x_Waifu2x_nativeDiagnosticGpu(
+    JNIEnv *env, jobject) {
+  std::lock_guard<std::mutex> lock(g_lock);
+  jclass string_class = env->FindClass("java/lang/String");
+  jobjectArray result = env->NewObjectArray(8, string_class, nullptr);
+  if (!result) return nullptr;
+  const auto set = [&](int index, const std::string &value) {
+    jstring text = env->NewStringUTF(value.c_str());
+    if (text) {
+      env->SetObjectArrayElement(result, index, text);
+      env->DeleteLocalRef(text);
+    }
+  };
+  // All supported Vulkan models select device 0. Enumeration alone does not
+  // establish that an inference ran on it.
+  if (ncnn::get_gpu_count() <= 0) {
+    set(0, "false");
+    return result;
+  }
+  const auto &gpu = ncnn::get_gpu_info(0);
+  const auto api = gpu.api_version();
+  set(0, "true");
+  set(1, gpu.device_name());
+  set(2, std::to_string((api >> 22) & 127) + "." +
+             std::to_string((api >> 12) & 1023) + "." + std::to_string(api & 4095));
+  set(3, std::to_string(gpu.driver_version()));
+  set(4, gpu.support_fp16_packed() ? "true" : "false");
+  set(5, gpu.support_fp16_storage() ? "true" : "false");
+  set(6, gpu.support_fp16_arithmetic() ? "true" : "false");
+  std::string extensions;
+  for (const auto &extension : gpu.deviceExtensionProperties()) {
+    if (!extensions.empty()) extensions += ';';
+    extensions += extension.extensionName;
+  }
+  set(7, extensions);
+  return result;
+}
+
 // The prebuilt NCNN package contains LLVM OpenMP. On some Android kernels its
 // affinity discovery trips an internal assertion on the first CPU resize and
 // terminates the entire process with SIGABRT. This must run before any NCNN
@@ -291,9 +330,17 @@ extern "C" JNIEXPORT jobject JNICALL
 Java_eu_kanade_tachiyomi_util_waifu2x_Waifu2x_nativeProcess(JNIEnv *env,
                                                             jobject thiz,
                                                             jobject bitmap,
-                                                            jint id) {
+                                                            jint id, jintArray diagnostic) {
   int ret = -1;
   jobject outBitmap = nullptr;
+  // backend, precision mode, enabled FP16 storage, enabled FP16 arithmetic, native result
+  jint observed[] = {-1, -1, -1, -1, -1};
+  const auto report = [&](int code) {
+    if (diagnostic && !env->ExceptionCheck()) {
+      observed[4] = code;
+      env->SetIntArrayRegion(diagnostic, 0, 5, observed);
+    }
+  };
 
   // Inference Scope (GPU) - Holds Lock for entire duration of incremental
   // process
@@ -303,18 +350,26 @@ Java_eu_kanade_tachiyomi_util_waifu2x_Waifu2x_nativeProcess(JNIEnv *env,
     // Update ID only after acquiring lock (now we are truly the active process)
     g_current_id.store(id);
 
-    if (!g_waifu2x)
+    if (!g_waifu2x) {
+      report(-2);
       return nullptr;
+    }
 
     AndroidBitmapInfo info{};
-    if (AndroidBitmap_getInfo(env, bitmap, &info) < 0)
+    if (AndroidBitmap_getInfo(env, bitmap, &info) < 0) {
+      report(-3);
       return nullptr;
-    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888)
+    }
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
+      report(-3);
       return nullptr;
+    }
 
     void *pixels;
-    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) < 0)
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) < 0) {
+      report(-3);
       return nullptr;
+    }
 
     int w = info.width;
     int h = info.height;
@@ -325,6 +380,7 @@ Java_eu_kanade_tachiyomi_util_waifu2x_Waifu2x_nativeProcess(JNIEnv *env,
     ncnn::Mat packed_input(w, h, (size_t)4u, 1);
     if (packed_input.empty()) {
       AndroidBitmap_unlockPixels(env, bitmap);
+      report(-4);
       return nullptr;
     }
     for (int y = 0; y < h; y++) {
@@ -347,6 +403,14 @@ Java_eu_kanade_tachiyomi_util_waifu2x_Waifu2x_nativeProcess(JNIEnv *env,
         g_realcugan_pro && is_monochrome_input);
 
     if (g_waifu2x) {
+      const auto observe_ncnn = [&](int backend) {
+        if (!diagnostic) return;
+        const auto &options = g_waifu2x->diagnostic_options();
+        observed[0] = backend == 0 && !options.use_vulkan_compute ? 3 : backend;
+        observed[1] = g_waifu2x->precision_mode;
+        observed[2] = options.use_fp16_storage;
+        observed[3] = options.use_fp16_arithmetic;
+      };
       int out_w = w * g_waifu2x->scale;
       int out_h = h * g_waifu2x->scale;
 
@@ -389,6 +453,7 @@ Java_eu_kanade_tachiyomi_util_waifu2x_Waifu2x_nativeProcess(JNIEnv *env,
           }
 
           if (g_requested_backend == 1 && qnn_backend::is_initialized()) {
+            if (diagnostic) observed[0] = 1;
             const auto qnn_start = std::chrono::steady_clock::now();
             ret = qnn_backend::process_rgba(
                 static_cast<const uint8_t *>(packed_input.data), w, h, w * 4,
@@ -404,6 +469,7 @@ Java_eu_kanade_tachiyomi_util_waifu2x_Waifu2x_nativeProcess(JNIEnv *env,
           }
 
           if (g_requested_backend == 2 && litert_backend::is_initialized()) {
+            if (diagnostic) observed[0] = 2;
             ret = litert_backend::process_rgba(
                 static_cast<const uint8_t *>(packed_input.data), w, h, w * 4,
                 static_cast<uint8_t *>(outPixels), outInfo.stride,
@@ -418,6 +484,7 @@ Java_eu_kanade_tachiyomi_util_waifu2x_Waifu2x_nativeProcess(JNIEnv *env,
           if (g_requested_backend == 0 && ret != 0 && !g_abort_processing.load() &&
               ncnn_texture_plan && !ncnn_texture_plan->any_risky &&
               g_waifu2x->has_gpu_pipeline()) {
+            observe_ncnn(4);
             const auto fused_start = std::chrono::steady_clock::now();
             ret = g_waifu2x->process_gpu(packed_input, outPixels,
                                          outInfo.stride, input_has_alpha,
@@ -431,6 +498,7 @@ Java_eu_kanade_tachiyomi_util_waifu2x_Waifu2x_nativeProcess(JNIEnv *env,
           }
 
           if (g_requested_backend == 0 && ret != 0 && !g_abort_processing.load()) {
+            observe_ncnn(0);
             LOGD("Fused GPU pipeline unavailable for this image; retrying staged path");
             const auto staged_start = std::chrono::steady_clock::now();
             ncnn::Mat in = ncnn::Mat::from_pixels(
@@ -463,6 +531,7 @@ Java_eu_kanade_tachiyomi_util_waifu2x_Waifu2x_nativeProcess(JNIEnv *env,
     }
   }
 
+  if (diagnostic) report(ret == 0 ? 0 : (g_abort_processing.load() ? -5 : -6));
   if (ret != 0 || !outBitmap) {
     LOGE("Waifu2x process failed or aborted");
     if (outBitmap) {
@@ -747,10 +816,10 @@ Java_eu_kanade_tachiyomi_util_waifu2x_Waifu2x_nativeInitRealCugan(
 
 extern "C" JNIEXPORT jobject JNICALL
 Java_eu_kanade_tachiyomi_util_waifu2x_Waifu2x_nativeProcessRealCugan(
-    JNIEnv *env, jobject thiz, jobject bitmap, jint id) {
+    JNIEnv *env, jobject thiz, jobject bitmap, jint id, jintArray diagnostic) {
   // Real-CUGAN uses same processing logic as Waifu2x in this simplified impl
   return Java_eu_kanade_tachiyomi_util_waifu2x_Waifu2x_nativeProcess(
-      env, thiz, bitmap, id);
+      env, thiz, bitmap, id, diagnostic);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

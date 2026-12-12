@@ -10,6 +10,7 @@ import coil3.request.allowHardware
 import eu.kanade.tachiyomi.data.coil.chapterId
 import eu.kanade.tachiyomi.data.coil.customDecoder
 import eu.kanade.tachiyomi.data.coil.enhanced
+import eu.kanade.tachiyomi.data.coil.diagnosticTrace
 import eu.kanade.tachiyomi.data.coil.mangaId
 import eu.kanade.tachiyomi.data.coil.pageIndex
 import eu.kanade.tachiyomi.data.coil.pageVariant
@@ -115,6 +116,7 @@ object ImageEnhancer {
     ) : Comparable<EnhanceRequest> {
         val cancelled = AtomicBoolean(false)
         val requeueOnCancel = AtomicBoolean(false)
+        internal var diagnostic: DiagnosticTrace? = null
 
         private fun effectivePriority(): Int {
             return when {
@@ -220,10 +222,10 @@ object ImageEnhancer {
         val requestGeneration = generation.get()
         initializeRuntime(context.applicationContext)
         val configHash = currentConfigHash()
-        if (
-            ImageEnhancementCache.isCached(mangaId, chapterId, pageIndex, configHash, pageVariant) ||
-            ImageEnhancementCache.isSkipped(mangaId, chapterId, pageIndex, configHash, pageVariant)
-        ) {
+        if (ImageEnhancementCache.isCached(mangaId, chapterId, pageIndex, configHash, pageVariant)) return
+        if (ImageEnhancementCache.isSkipped(mangaId, chapterId, pageIndex, configHash, pageVariant)) {
+            EnhancementDiagnostics.trace(mangaId, chapterId, pageIndex, pageVariant)
+                ?.record(DiagnosticStage.SKIPPED, "existing_marker")
             return
         }
         if (ImageEnhancementCache.isSavePending(mangaId, chapterId, pageIndex, pageVariant, configHash)) return
@@ -269,6 +271,7 @@ object ImageEnhancer {
                 // Upgrade priority: Remove existing (likely Low) and re-add as High
                 val removed = queue.remove(existingRequest)
                 if (removed) {
+                    existingRequest.diagnostic?.record(DiagnosticStage.CANCELLED, "priority_replaced")
                     logcat(LogPriority.DEBUG) {
                         "ImageEnhancer: Upgrading page $pageIndex/$pageVariant to High Priority"
                     }
@@ -300,6 +303,8 @@ object ImageEnhancer {
             requestGeneration,
             seqGenerator.getAndIncrement(),
         )
+        req.diagnostic = EnhancementDiagnostics.trace(mangaId, chapterId, pageIndex, pageVariant, attempt = true)
+        req.diagnostic?.record(DiagnosticStage.QUEUED)
         pendingRequests[requestKey] = req
         queue.offer(req)
         queueSignal.trySend(Unit)
@@ -344,6 +349,9 @@ object ImageEnhancer {
     @Synchronized
     fun cancelAll(reason: String = "cancelAll", resetNative: Boolean = true) {
         generation.incrementAndGet()
+        if (EnhancementDiagnostics.isRunning) {
+            pendingRequests.values.forEach { it.diagnostic?.record(DiagnosticStage.CANCELLED, "generation_changed") }
+        }
         queue.clear()
         pendingRequests.clear()
         activeJob?.cancel(CancellationException("Image enhancement cancelled: $reason"))
@@ -440,12 +448,14 @@ object ImageEnhancer {
     @Synchronized
     fun cancel(mangaId: Long, chapterId: Long, pageIndex: Int, pageVariant: String = "") {
         val requestKey = requestKey(mangaId, chapterId, pageIndex, pageVariant)
-        if (pendingRequests.remove(requestKey) != null) {
+        val pending = pendingRequests.remove(requestKey)
+        if (pending != null) {
             val removed = queue.removeIf {
                 it.mangaId == mangaId && it.chapterId == chapterId && it.pageIndex == pageIndex &&
                     it.pageVariant == pageVariant
             }
             if (removed) {
+                pending.diagnostic?.record(DiagnosticStage.CANCELLED, "page_cancelled")
                 logcat(LogPriority.DEBUG) { "ImageEnhancer: Cancelled page $pageIndex/$pageVariant" }
             }
         }
@@ -467,6 +477,7 @@ object ImageEnhancer {
                 !isFocusedTarget(req.pageIndex, req.pageVariant)
             ) {
                 pendingRequests.remove(req.key, req)
+                req.diagnostic?.record(DiagnosticStage.CANCELLED, "outside_preload_window")
                 logcat(LogPriority.DEBUG) {
                     "ImageEnhancer: Pruned page ${req.pageIndex}/${req.pageVariant} (reason: < $thresholdPageIndex)"
                 }
@@ -484,6 +495,7 @@ object ImageEnhancer {
                 !isFocusedTarget(req.pageIndex, req.pageVariant)
             ) {
                 pendingRequests.remove(req.key, req)
+                req.diagnostic?.record(DiagnosticStage.CANCELLED, "outside_preload_window")
                 logcat(LogPriority.DEBUG) {
                     "ImageEnhancer: Pruned page ${req.pageIndex}/${req.pageVariant} (reason: > $thresholdPageIndex)"
                 }
@@ -497,7 +509,10 @@ object ImageEnhancer {
     private suspend fun processRequest(req: EnhanceRequest) {
         try {
             val resetJob = synchronized(this) {
-                if (req.generation != generation.get() || pendingRequests[req.key] !== req) return
+                if (req.generation != generation.get() || pendingRequests[req.key] !== req) {
+                    req.diagnostic?.record(DiagnosticStage.STALE, "obsolete_request")
+                    return
+                }
                 activeMangaId = req.mangaId
                 activeChapterId = req.chapterId
                 activePageIndex = req.pageIndex
@@ -506,6 +521,8 @@ object ImageEnhancer {
                 activePhase = ProcessingPhase.PREPARING
                 nativeResetJob
             }
+            req.diagnostic?.record(DiagnosticStage.STARTED)
+            req.diagnostic?.sample(req.context)
             // A reset must finish before this attempt can initialize a new model.
             resetJob?.join()
             if (req.generation != generation.get() || req.cancelled.get()) return
@@ -516,7 +533,11 @@ object ImageEnhancer {
             logcat(LogPriority.DEBUG) {
                 "ImageEnhancer: Processing page ${req.pageIndex}/${req.pageVariant} (priority=${req.priority})"
             }
-            val data = req.dataProvider() ?: return
+            val data = req.dataProvider() ?: run {
+                req.diagnostic?.record(DiagnosticStage.FAILED, "source_unavailable")
+                return
+            }
+            req.diagnostic?.record(DiagnosticStage.INPUT)
             if (req.generation != generation.get() || req.cancelled.get()) return
             Waifu2x.prepareProcessing()
             if (req.cancelled.get()) return
@@ -530,6 +551,12 @@ object ImageEnhancer {
                 .chapterId(req.chapterId)
                 .pageIndex(req.pageIndex)
                 .pageVariant(req.pageVariant)
+                .diagnosticTrace(req.diagnostic)
+                .apply {
+                    req.diagnostic?.let { trace ->
+                        listener(onError = { _, _ -> trace.record(DiagnosticStage.FAILED, "coil_request") })
+                    }
+                }
                 .build()
 
             val disposable = SingletonImageLoader.get(req.context).enqueue(request)
@@ -543,6 +570,7 @@ object ImageEnhancer {
             }
             job.await()
         } catch (e: OutOfMemoryError) {
+            req.diagnostic?.record(DiagnosticStage.FAILED, "out_of_memory")
             if (req.generation == generation.get() && !req.cancelled.get()) {
                 ImageEnhancementCache.saveSkippedToCache(
                     req.mangaId,
@@ -658,6 +686,7 @@ object ImageEnhancer {
             request.requeueOnCancel.set(true)
         }
         if (!request.cancelled.compareAndSet(false, true)) return
+        request.diagnostic?.record(DiagnosticStage.CANCELLED, "preempted")
 
         logcat(LogPriority.DEBUG) {
             "ImageEnhancer: Preempting active page $activePageIndex/$activePageVariant ($reason)"

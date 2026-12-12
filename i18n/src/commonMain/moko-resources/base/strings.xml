@@ -1228,6 +1228,13 @@
     <string name="browse_jump_to_page">Jump to page</string>
     <string name="browse_page_number_label">Page number</string>
     <string name="reader_image_enhancement">Image enhancement</string>
+    <string name="reader_diagnostics">Performance diagnostics</string>
+    <string name="reader_diagnostics_start">Start measurement</string>
+    <string name="reader_diagnostics_stop">End measurement</string>
+    <string name="reader_diagnostics_export">Share CSV</string>
+    <string name="reader_diagnostics_clear">Delete diagnostic records</string>
+    <string name="reader_diagnostics_export_error">Could not share the diagnostic CSV.</string>
+    <string name="reader_diagnostics_summary">Backend: %1$s · Model: %2$s\nProcessed: %3$s · Enhanced draws: %4$s\nSkipped: %5$s · Cancelled: %6$s · Errors: %7$s\nMedian: %8$s ms · P95: %9$s ms · Pages/s: %10$s\nFirst enhanced draw: %11$s ms · Cached before first draw: %12$s\nDropped records: %13$s</string>
     <string name="reader_image_enhancement_toast">Image enhancement %1$s</string>
     <string name="reader_processing_backend">Processing backend</string>
     <string name="reader_backend_vulkan">Vulkan GPU</string>

@@ -27,6 +27,8 @@ class WebtoonStripImageView(context: Context) : View(context) {
 
     /** Decodes the page again after its strips were freed off screen. */
     var onReload: (() -> Unit)? = null
+    internal var hasDrawnStrips = false
+        private set
 
     private var isReleasedOffScreen = false
 
@@ -69,6 +71,7 @@ class WebtoonStripImageView(context: Context) : View(context) {
 
     // A page's strips can be hundreds of MB, which would otherwise wait for a garbage collection to be freed
     private fun releaseStrips() {
+        hasDrawnStrips = false
         val released = strips
         strips = emptyList()
         released.forEach(Bitmap::recycle)
@@ -94,6 +97,7 @@ class WebtoonStripImageView(context: Context) : View(context) {
             if (top >= clipRect.bottom) break
             dstRect.set(0, top, width, bottom)
             canvas.drawBitmap(strip, null, dstRect, paint)
+            hasDrawnStrips = true
         }
     }
 

@@ -9,6 +9,7 @@ import coil3.size.Scale
 import coil3.size.Size
 import coil3.size.isOriginal
 import coil3.size.pxOrElse
+import eu.kanade.tachiyomi.util.waifu2x.DiagnosticTrace
 
 internal inline fun Size.widthPx(scale: Scale, original: () -> Int): Int {
     return if (isOriginal) original() else width.toPx(scale)
@@ -100,3 +101,11 @@ val Options.newDecoder: Boolean
     get() = getExtra(newDecoderKey)
 
 private val newDecoderKey = Extras.Key(default = false)
+private val diagnosticTraceKey = Extras.Key<DiagnosticTrace?>(default = null)
+
+internal fun ImageRequest.Builder.diagnosticTrace(trace: DiagnosticTrace?) = apply {
+    if (trace != null) extras[diagnosticTraceKey] = trace
+}
+
+internal val Options.diagnosticTrace: DiagnosticTrace?
+    get() = getExtra(diagnosticTraceKey)

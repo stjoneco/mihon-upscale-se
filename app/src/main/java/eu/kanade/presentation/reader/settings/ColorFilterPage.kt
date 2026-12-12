@@ -157,6 +157,7 @@ internal fun ColumnScope.ColorFilterPage(viewModel: ReaderSettingsViewModel) {
             viewModel.preferences.realCuganEnabled().set(!realCuganEnabled)
         },
     )
+    EnhancementDiagnosticsSettings(viewModel.preferences)
     if (realCuganEnabled) {
         val realCuganModel by viewModel.preferences.realCuganModel().collectAsState()
         val realEsrganStyle by viewModel.preferences.realEsrganStyle().collectAsState()
