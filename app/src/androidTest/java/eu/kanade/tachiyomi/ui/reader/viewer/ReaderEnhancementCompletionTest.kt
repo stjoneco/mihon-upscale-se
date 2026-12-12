@@ -1,7 +1,11 @@
 package eu.kanade.tachiyomi.ui.reader.viewer
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import android.widget.TextView
 import android.widget.FrameLayout
@@ -48,6 +52,130 @@ import java.util.concurrent.TimeUnit
 @RunWith(AndroidJUnit4::class)
 class ReaderEnhancementCompletionTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test
+    fun benchmarkBundledModel() {
+        val arguments = InstrumentationRegistry.getArguments()
+        val model = arguments.getString("model")?.toInt() ?: return
+        require(model in setOf(0, 2, 5, 18))
+        val tile = arguments.getString("tile", "128").toInt()
+        val noise = arguments.getString("noise", "0").toInt()
+        val resolution = arguments.getString("resolution", "480x720").split('x').map(String::toInt)
+        val trials = arguments.getString("trials", "3").toInt()
+        val sustainedSeconds = arguments.getString("seconds", "0").toInt()
+        val sample = arguments.getString("sample", "jpeg")
+        val name = arguments.getString("name", "screen")
+        require(name.matches(Regex("[a-z0-9_-]+")))
+        require(tile in setOf(64, 128, 192, 256) && (noise == 0 || model == 0 && noise == 1))
+        require(resolution.size == 2 && resolution[0] in 240..800 && resolution[1] in 360..1600)
+        require(trials in 1..20 && sustainedSeconds in 0..300)
+        val (width, height) = resolution
+        val source = benchmarkSource(width, height, sample)
+        val output = File(context.cacheDir, "se-model-benchmark/$name").apply { mkdirs() }
+        val thermal = context.getSystemService(PowerManager::class.java)
+        val preferences = Injekt.get<ReaderPreferences>()
+        val started = SystemClock.elapsedRealtime()
+        var index = 0
+        try {
+            Waifu2x.resetRealCugan()
+            do {
+                check(thermal.currentThermalStatus < PowerManager.THERMAL_STATUS_SEVERE)
+                val file = File(output, "trial-$index.csv")
+                val trace = {
+                    EnhancementDiagnostics.stop()
+                    val snapshot = requireNotNull(EnhancementDiagnostics.snapshot())
+                    EnhancementDiagnostics.export(context, snapshot).copyTo(file, overwrite = true)
+                }
+                try {
+                    withReader(
+                        beforeDisplay = { _, _ -> EnhancementDiagnostics.start(context, preferences, null, null) },
+                        model = model, tile = tile, noise = noise, width = width, height = height,
+                        sourceBytes = source, preserveNativeModel = true, webtoon = height > 1000,
+                    ) { scenario, view, mangaId, chapterId, _ ->
+                        // Webtoon does not trigger a bitmap enhancement on the originals' first draw.
+                        // Select the now-visible strip as in the existing Webtoon regression fixture.
+                        if (height > 1000) {
+                            scenario.onActivity {
+                                view.onPageSelected(true)
+                                view.promoteEnhancementRequest()
+                            }
+                        }
+                        awaitReader(scenario, 55_000) {
+                            check(thermal.currentThermalStatus < PowerManager.THERMAL_STATUS_SEVERE)
+                            val events = EnhancementDiagnostics.snapshot()?.events.orEmpty()
+                            check(events.none { it.stage == DiagnosticStage.OUTCOME && it.detail.startsWith("unknown;") }) {
+                                "Unknown enhancement outcome; see trial CSV"
+                            }
+                            events.any { it.stage == DiagnosticStage.ENHANCED_DRAWN }
+                        }
+                        if (index == 0) {
+                            val config = ImageEnhancementCache.getConfigHash(preferences)
+                            requireNotNull(ImageEnhancementCache.getCachedImage(mangaId, chapterId, 0, config))
+                                .copyTo(File(output, "enhanced.webp"), overwrite = true)
+                            File(output, "original.jpg").writeBytes(source)
+                        }
+                    }
+                } finally {
+                    if (EnhancementDiagnostics.snapshot() != null) trace()
+                    EnhancementDiagnostics.clear()
+                }
+                index++
+            } while (if (sustainedSeconds > 0) SystemClock.elapsedRealtime() - started < sustainedSeconds * 1000L else index <= trials)
+        } finally {
+            Waifu2x.resetRealCugan()
+        }
+    }
+
+    private fun benchmarkSource(width: Int, height: Int, sample: String): ByteArray {
+        require(sample in setOf("jpeg", "blur", "clean"))
+        val divisor = if (sample == "blur") 2 else 1
+        val drawn = Bitmap.createBitmap(width / divisor, height / divisor, Bitmap.Config.ARGB_8888)
+        val image = try {
+            val canvas = Canvas(drawn)
+            canvas.scale(1f / divisor, 1f / divisor)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            for (y in 0 until height) {
+                paint.color = Color.rgb(40 + 105 * y / height, 72 + 90 * y / height, 132 + 53 * y / height)
+                canvas.drawRect(0f, y.toFloat(), width.toFloat(), y + 1f, paint)
+            }
+            val w = width.toFloat()
+            for (row in 0 until 3) {
+                val top = (row + 0.2f) * height / 3f
+                paint.color = Color.rgb(61, 41, 55)
+                canvas.drawOval(w * .12f, top, w * .61f, top + w * .53f, paint)
+                paint.color = Color.rgb(232, 171, 133)
+                canvas.drawOval(w * .15f, top + w * .03f, w * .58f, top + w * .49f, paint)
+                paint.color = Color.rgb(49, 35, 50)
+                canvas.drawOval(w * .23f, top + w * .18f, w * .32f, top + w * .22f, paint)
+                canvas.drawOval(w * .40f, top + w * .18f, w * .49f, top + w * .22f, paint)
+                canvas.drawArc(w * .30f, top + w * .29f, w * .43f, top + w * .34f, 0f, 180f, true, paint)
+                paint.color = Color.rgb(248, 242, 219)
+                canvas.drawRoundRect(w * .48f, top + w * .02f, w * .96f, top + w * .19f, 9f, 9f, paint)
+                paint.color = Color.rgb(28, 24, 31)
+                paint.textSize = w * .038f
+                canvas.drawText("Texto 08 · ¿1 o l?", w * .51f, top + w * .09f, paint)
+                paint.textSize = w * .025f
+                canvas.drawText("Sombra y contorno", w * .51f, top + w * .14f, paint)
+                paint.color = Color.rgb(211, 91, 122)
+                for (line in 0 until 12) {
+                    val y = top + w * .30f + line * 3f
+                    canvas.drawLine(w * .67f, y, w * .92f, y - 8f, paint)
+                }
+            }
+            Bitmap.createScaledBitmap(drawn, width, height, true)
+        } catch (failure: Throwable) {
+            drawn.recycle()
+            throw failure
+        }
+        return try {
+            ByteArrayOutputStream().also {
+                check(image.compress(Bitmap.CompressFormat.JPEG, if (sample == "jpeg") 28 else 97, it))
+            }.toByteArray()
+        } finally {
+            if (image !== drawn) image.recycle()
+            drawn.recycle()
+        }
+    }
 
     @Test
     fun visibleOriginalIsEnhancedAndTheReaderShowsCompleted() = withReader { scenario, view, mangaId, chapterId, hash ->
@@ -366,6 +494,9 @@ class ReaderEnhancementCompletionTest {
         webtoon: Boolean = false,
         sizedFrame: Boolean = false,
         tile: Int = 32,
+        noise: Int = 0,
+        sourceBytes: ByteArray? = null,
+        preserveNativeModel: Boolean = false,
         verify: (ActivityScenario<MainActivity>, ReaderPageImageView, Long, Long, String) -> Unit,
     ) {
         val preferences = Injekt.get<ReaderPreferences>()
@@ -384,7 +515,7 @@ class ReaderEnhancementCompletionTest {
             set(preferences.realCuganProcessingBackend(), processingBackend)
             set(preferences.realCuganModel(), model)
             set(preferences.realEsrganStyle(), Waifu2x.REAL_ESRGAN_STYLE_ANIME)
-            set(preferences.realCuganNoiseLevel(), 0)
+            set(preferences.realCuganNoiseLevel(), noise)
             set(preferences.realCuganScale(), 2)
             set(preferences.realCuganPrecision(), precision)
             set(preferences.realCuganTileSize(), tile)
@@ -395,17 +526,25 @@ class ReaderEnhancementCompletionTest {
             set(preferences.sePixelLimit(), 9)
             ImageEnhancementCache.init(context)
             val hash = ImageEnhancementCache.getConfigHash(preferences)
-            ImageEnhancer.reset(0)
-            beforeDisplay(mangaId, chapterId)
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
-                for (y in 0 until this.height) {
-                    for (x in 0 until this.width) setPixel(x, y, Color.rgb(40 + (x % 60) * 3, 50 + (y % 80) * 2, 90 + x % 60))
-                }
+            if (preserveNativeModel) {
+                set(preferences.realCuganFp16Arithmetic(), false)
+                set(preferences.realCuganPerformanceMode(), 0)
+                set(preferences.realCuganMaxSizeWidth(), 1600)
+                set(preferences.realCuganMaxSizeHeight(), 1600)
+                ImageEnhancer.reprioritizeAround(0)
+            } else {
+                ImageEnhancer.reset(0)
             }
-            val bytes = try {
-                ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
-            } finally {
-                bitmap.recycle()
+            beforeDisplay(mangaId, chapterId)
+            val bytes = sourceBytes ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).run {
+                try {
+                    for (y in 0 until this.height) {
+                        for (x in 0 until this.width) setPixel(x, y, Color.rgb(40 + (x % 60) * 3, 50 + (y % 80) * 2, 90 + x % 60))
+                    }
+                    ByteArrayOutputStream().also { compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+                } finally {
+                    recycle()
+                }
             }
             val page = ReaderPage(0, stream = { bytes.inputStream() }).apply {
                 chapter = ReaderChapter(Chapter.create().copy(id = chapterId, mangaId = mangaId))
@@ -452,7 +591,7 @@ class ReaderEnhancementCompletionTest {
                 scenario.onActivity { view?.recycle() }
             }
         } finally {
-            ImageEnhancer.cancelAll("reader completion test finished")
+            ImageEnhancer.cancelAll("reader completion test finished", resetNative = !preserveNativeModel)
             restore.asReversed().forEach { it() }
             ImageEnhancementCache.clearChapterCache(mangaId, chapterId)
         }
@@ -466,8 +605,8 @@ class ReaderEnhancementCompletionTest {
         view.children.filterIsInstance<TextView>().firstOrNull { it.isShown }?.text?.toString() == expected
     }
 
-    private fun awaitReader(scenario: ActivityScenario<MainActivity>, condition: () -> Boolean) = runBlocking {
-        withTimeout(90_000) {
+    private fun awaitReader(scenario: ActivityScenario<MainActivity>, timeout: Long = 90_000, condition: () -> Boolean) = runBlocking {
+        withTimeout(timeout) {
             while (true) {
                 var matched = false
                 scenario.onActivity { matched = condition() }

@@ -14,7 +14,6 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
-import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancementCache
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -35,7 +34,12 @@ import java.util.concurrent.TimeUnit
 @RunWith(AndroidJUnit4::class)
 class ReaderProcessedSwapTest {
     @Test
-    fun zoomDuringDrawingOnlyRemovesOutgoingImageAfterTheDrawReturns() = withReader { scenario, viewer, hash ->
+    fun zoomDuringDrawingOnlyRemovesOutgoingImageAfterTheDrawReturns() = verifyZoomDuringSwap(profileMode = 0)
+
+    @Test
+    fun seProfileZoomDuringDrawingOnlyRemovesOutgoingImageAfterTheDrawReturns() = verifyZoomDuringSwap(profileMode = 1)
+
+    private fun verifyZoomDuringSwap(profileMode: Int) = withReader(profileMode) { scenario, viewer, hash ->
         lateinit var original: SubsamplingScaleImageView
         scenario.onActivity {
             original = viewer.images.single()
@@ -142,16 +146,15 @@ class ReaderProcessedSwapTest {
         assertTrue(zoomDelayElapsed.await(5, TimeUnit.SECONDS))
     }
 
-    private fun withReader(verify: (ActivityScenario<MainActivity>, SwapReader, String) -> Unit) {
+    private fun withReader(profileMode: Int = 0, verify: (ActivityScenario<MainActivity>, SwapReader, String) -> Unit) {
         val preferences = Injekt.get<ReaderPreferences>()
         val enhancementEnabled = preferences.realCuganEnabled()
         val profile = preferences.seProfileMode()
         val previousProfile = profile.get()
         val previousValue = enhancementEnabled.get()
         enhancementEnabled.set(true)
-        profile.set(0) // This fixture injects a legacy cached image before it has a real page/viewport binding.
+        profile.set(profileMode)
         try {
-            val hash = ImageEnhancementCache.getConfigHash(preferences)
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 lateinit var viewer: SwapReader
                 scenario.onActivity { activity ->
@@ -167,7 +170,12 @@ class ReaderProcessedSwapTest {
                     )
                 }
                 awaitReader(scenario) { viewer.loadCount == 1 }
-                scenario.onActivity { viewer.capturePosts = true }
+                lateinit var hash: String
+                scenario.onActivity {
+                    check(viewer.width > 0 && viewer.height > 0)
+                    hash = viewer.configurationForMeasuredViewport()
+                    viewer.capturePosts = true
+                }
                 verify(scenario, viewer, hash)
             }
         } finally {
@@ -206,6 +214,8 @@ class ReaderProcessedSwapTest {
         }
 
         fun runDeferredPost() = deferredPosts.removeFirst().run()
+
+        fun configurationForMeasuredViewport(): String = currentEnhancementConfigHash()
 
         fun setEnhanced(index: Int, hash: String, width: Int, height: Int) {
             val bitmap = solidBitmap(width, height, Color.RED)
