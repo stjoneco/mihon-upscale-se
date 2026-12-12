@@ -93,6 +93,8 @@ class PagerPageHolder(
     )
 
     override val diagnosticCanAttributePage get() = extraPage == null
+    override fun enhancementSlotWidth(contentWidth: Int) = if (extraPage == null) contentWidth else contentWidth / 2
+    override fun enhancementScaleType() = viewer.config.imageScaleType
 
     /**
      * Item that identifies this view. Needed by the adapter to not recreate views.
@@ -647,6 +649,7 @@ class PagerPageHolder(
 
     private fun currentEnhancedFile(targetPage: ReaderPage): java.io.File? {
         if (!readerPreferences.realCuganEnabled().get()) return null
+        if (readerPreferences.seProfile() != null && enhancementViewport() == null) return null
         // A source page must be inspected at full width once so the pager can create its sibling
         // half. Using a cached half before that point makes the wide-page detector see a portrait
         // image and the InsertPage is never added.
@@ -666,10 +669,6 @@ class PagerPageHolder(
             key.configHash,
             key.pageVariant,
         )
-    }
-
-    private fun currentEnhancementConfigHash(): String {
-        return ImageEnhancementCache.getConfigHash(readerPreferences)
     }
 
     private fun enhancementCacheKey(targetPage: ReaderPage): ImageEnhancementCache.CacheKey? {
@@ -1317,7 +1316,8 @@ class PagerPageHolder(
         targetPage.stream ?: return
 
         ImageEnhancementCache.init(context)
-        val configHash = ImageEnhancementCache.getConfigHash(readerPreferences)
+        val viewport = enhancementViewport()
+        val configHash = ImageEnhancementCache.getConfigHash(readerPreferences, viewport)
 
         val pageVariant = enhancementVariantFor(targetPage)
         if (ImageEnhancementCache.isCached(mangaId, chapterId, targetPage.index, configHash, pageVariant)) {
@@ -1325,6 +1325,7 @@ class PagerPageHolder(
         }
 
         if (ImageEnhancementCache.isSkipped(mangaId, chapterId, targetPage.index, configHash, pageVariant)) {
+            if (readerPreferences.seProfile() != null) return
             ImageEnhancementCache.removeSkipMarker(mangaId, chapterId, targetPage.index, configHash, pageVariant)
         }
 
@@ -1343,6 +1344,7 @@ class PagerPageHolder(
             pageIndex = targetPage.index,
             highPriority = true,
             pageVariant = pageVariant,
+            viewport = viewport,
         ) {
             enhancedStream?.let(::readEnhancementSource)
                 ?: originalStream?.let(::readEnhancementSource)

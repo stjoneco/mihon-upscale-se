@@ -33,6 +33,7 @@ import eu.kanade.tachiyomi.util.mediatek.MediaTekNpu
 import eu.kanade.tachiyomi.util.npu.NpuModelStatus
 import eu.kanade.tachiyomi.util.qnn.QnnModelContexts
 import eu.kanade.tachiyomi.util.waifu2x.Waifu2x
+import eu.kanade.tachiyomi.util.waifu2x.SeProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import tachiyomi.core.common.preference.getAndSet
@@ -158,7 +159,37 @@ internal fun ColumnScope.ColorFilterPage(viewModel: ReaderSettingsViewModel) {
         },
     )
     EnhancementDiagnosticsSettings(viewModel.preferences)
+    val seMode by viewModel.preferences.seProfileMode().collectAsState()
     if (realCuganEnabled) {
+        SettingsChipRow(MR.strings.reader_se_profile) {
+            listOf(MR.strings.reader_se_off, MR.strings.reader_se_automatic, MR.strings.reader_se_restore)
+                .forEachIndexed { index, label ->
+                    FilterChip(
+                        selected = seMode == index,
+                        onClick = { viewModel.preferences.seProfileMode().set(index) },
+                        label = { Text(stringResource(label)) },
+                    )
+                }
+        }
+    }
+    if (realCuganEnabled && seMode in 1..2) {
+        Text(stringResource(MR.strings.reader_se_preset), modifier = Modifier.padding(horizontal = 12.dp))
+        val pixelLimit by viewModel.preferences.sePixelLimit().collectAsState()
+        SettingsChipRow(MR.strings.reader_se_pixel_limit) {
+            SeProfile.pixelLimits.forEach { limit ->
+                FilterChip(
+                    selected = pixelLimit == limit,
+                    onClick = { viewModel.preferences.sePixelLimit().set(limit) },
+                    label = { Text("$limit MP") },
+                )
+            }
+        }
+        CheckboxItem(
+            label = stringResource(MR.strings.reader_show_processing_status),
+            pref = viewModel.preferences.realCuganShowStatus(),
+        )
+    }
+    if (realCuganEnabled && seMode !in 1..2) {
         val realCuganModel by viewModel.preferences.realCuganModel().collectAsState()
         val realEsrganStyle by viewModel.preferences.realEsrganStyle().collectAsState()
         val realCuganNoiseLevel by viewModel.preferences.realCuganNoiseLevel().collectAsState()

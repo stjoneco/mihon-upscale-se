@@ -598,7 +598,25 @@ object ImageEnhancementCache {
     /**
      * Generate a unique hash string based on current settings
      */
-    fun getConfigHash(preferences: ReaderPreferences): String = getConfigHash(
+    fun getConfigHash(preferences: ReaderPreferences, viewport: SeViewport? = null): String =
+        getConfigHash(preferences, viewport, preferences.seProfile())
+
+    internal fun getConfigHash(preferences: ReaderPreferences, viewport: SeViewport?, profile: SeProfile?): String {
+        if (profile != null) {
+            return profile.cacheKey(
+                getConfigHash(
+                    noise = SeProfile.NOISE, scale = SeProfile.SCALE, model = SeProfile.MODEL,
+                    realEsrganStyle = SeProfile.STYLE, tileSize = SeProfile.TILE,
+                    precision = SeProfile.PRECISION, fp16Arithmetic = SeProfile.FP16_ARITHMETIC,
+                    processingBackend = SeProfile.BACKEND, inkFilter = SeProfile.INK,
+                ),
+                viewport,
+            )
+        }
+        return manualConfigHash(preferences)
+    }
+
+    private fun manualConfigHash(preferences: ReaderPreferences): String = getConfigHash(
         noise = preferences.realCuganNoiseLevel().get(),
         scale = preferences.realCuganScale().get(),
         model = preferences.realCuganModel().get(),

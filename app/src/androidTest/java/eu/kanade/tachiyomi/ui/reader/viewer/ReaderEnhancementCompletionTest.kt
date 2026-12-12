@@ -2,7 +2,10 @@ package eu.kanade.tachiyomi.ui.reader.viewer
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.util.Log
 import android.widget.TextView
+import android.widget.FrameLayout
+import android.widget.ScrollView
 import androidx.core.view.children
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -15,6 +18,7 @@ import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.util.qnn.QnnModelContexts
 import eu.kanade.tachiyomi.util.waifu2x.DiagnosticStage
+import eu.kanade.tachiyomi.util.waifu2x.DiagnosticEvent
 import eu.kanade.tachiyomi.util.waifu2x.EnhancementDiagnostics
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancementCache
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
@@ -122,6 +126,111 @@ class ReaderEnhancementCompletionTest {
     }
 
     @Test
+    fun seProfileUsesAnimeFp32AndDrawsTheSizedCache() {
+        withSeProfile(1, 48, 64) { scenario, _, events ->
+            awaitReader(scenario) { events().any { it.stage == DiagnosticStage.ENHANCED_DRAWN } }
+            val trace = events()
+            assertTrue(trace.any { it.stage == DiagnosticStage.CONFIGURATION && "Real-ESRGAN animevideov3" in it.detail })
+            assertTrue(trace.any {
+                it.stage == DiagnosticStage.ENGINE && it.detail.startsWith("Vulkan") &&
+                    "precision=1;fp16_storage_enabled=0;fp16_arithmetic_enabled=0" in it.detail
+            })
+            assertTrue(trace.any { it.stage == DiagnosticStage.PREPARED && it.width == 48 && it.height == 64 })
+            assertTrue(trace.any { it.stage == DiagnosticStage.SAVED && it.width == 96 && it.height == 128 })
+            assertTrue(trace.any { it.stage == DiagnosticStage.RECOVERED })
+        }
+    }
+
+    @Test
+    fun seAutomaticKeepsSufficientSourceButExplicitRestorationUsesNativeInput() {
+        withSeProfile(1, 600, 900) { scenario, _, events ->
+            awaitReader(scenario) { events().any { it.stage == DiagnosticStage.SKIPPED && it.detail == "adequate_resolution" } }
+            assertTrue(events().any { it.stage == DiagnosticStage.ORIGINAL_DRAWN })
+            assertTrue(events().none { it.stage == DiagnosticStage.INFER_STARTED })
+        }
+        withSeProfile(2, 600, 900) { scenario, _, events ->
+            awaitReader(scenario) { events().any { it.stage == DiagnosticStage.ENHANCED_DRAWN } }
+            assertTrue(events().any { it.stage == DiagnosticStage.PREPARED && it.width == 600 && it.height == 900 })
+            assertTrue(events().any { it.stage == DiagnosticStage.PROCESSED && it.width == 1200 && it.height == 1800 })
+            assertTrue(events().any { it.stage == DiagnosticStage.SAVED && it.width == 600 && it.height == 900 })
+        }
+    }
+
+    @Test
+    fun seWebtoonRetainsHeightAndScrollOffsetAfterReplacement() {
+        withSeProfile(1, 160, 900, webtoon = true) { scenario, view, events ->
+            awaitReader(scenario) { events().any { it.stage == DiagnosticStage.ORIGINAL_DRAWN } }
+            var originalHeight = 0
+            var scrollOffset = 0
+            scenario.onActivity {
+                val scroll = view.parent as ScrollView
+                scroll.scrollTo(0, 200)
+                originalHeight = view.height
+                scrollOffset = scroll.scrollY
+                view.onPageSelected(true)
+                view.promoteEnhancementRequest()
+            }
+            awaitReader(scenario) { events().any { it.stage == DiagnosticStage.ENHANCED_DRAWN } }
+            scenario.onActivity {
+                assertEquals(originalHeight, view.height)
+                assertEquals(scrollOffset, (view.parent as ScrollView).scrollY)
+                assertTrue(scrollOffset > 0)
+            }
+            assertTrue(events().any { it.stage == DiagnosticStage.SAVED && it.width == 320 && it.height == 1800 })
+        }
+    }
+
+    @Test
+    fun seStoresFewerPixelsThanManualSettingsWithIdenticalModelAndInput() {
+        for (mode in listOf(0, 1)) {
+            withSeProfile(mode, 240, 360) { scenario, _, events ->
+                awaitReader(scenario) { events().any { it.stage == DiagnosticStage.ENHANCED_DRAWN } }
+                val trace = events()
+                fun event(stage: DiagnosticStage) = trace.first { it.stage == stage }
+                assertTrue("Real-ESRGAN animevideov3" in event(DiagnosticStage.CONFIGURATION).detail)
+                val input = event(DiagnosticStage.PREPARED)
+                val native = event(DiagnosticStage.PROCESSED)
+                val saved = event(DiagnosticStage.SAVED)
+                assertEquals(240, input.width)
+                assertEquals(360, input.height)
+                assertEquals(480, native.width)
+                assertEquals(720, native.height)
+                assertEquals(if (mode == 0) 480 else 360, saved.width)
+                assertEquals(if (mode == 0) 720 else 540, saved.height)
+                val pss = trace.firstOrNull { it.stage == DiagnosticStage.DEVICE_SAMPLE }?.detail ?: "unknown"
+                Log.i(
+                    "SeProfileComparison",
+                    "synthetic mode=$mode started_to_saved_ms=${saved.ms - event(DiagnosticStage.STARTED).ms} " +
+                        "native_ms=${native.ms - event(DiagnosticStage.INFER_STARTED).ms} " +
+                        "original_to_enhanced_draw_ms=${event(DiagnosticStage.ENHANCED_DRAWN).ms - event(DiagnosticStage.ORIGINAL_DRAWN).ms} " +
+                        "input=${input.width}x${input.height} native=${native.width}x${native.height} saved=${saved.width}x${saved.height} $pss",
+                )
+            }
+        }
+    }
+
+    private fun withSeProfile(
+        mode: Int,
+        width: Int,
+        height: Int,
+        webtoon: Boolean = false,
+        verify: (ActivityScenario<MainActivity>, ReaderPageImageView, () -> List<DiagnosticEvent>) -> Unit,
+    ) {
+        val preferences = Injekt.get<ReaderPreferences>()
+        try {
+            withReader(
+                beforeDisplay = { _, _ -> EnhancementDiagnostics.start(context, preferences, null, null) },
+                width = width, height = height, seMode = mode, webtoon = webtoon,
+                sizedFrame = true, tile = 128, model = Waifu2x.MODEL_REAL_ESRGAN_ANIME,
+            ) { scenario, view, _, _, _ ->
+                verify(scenario, view) { requireNotNull(EnhancementDiagnostics.snapshot()).events }
+            }
+        } finally {
+            EnhancementDiagnostics.clear()
+        }
+    }
+
+    @Test
     fun firstPageIsDisplayedAfterQnnAutomaticallyFallsBackToInt8() {
         assumeTrue("Integer-only Qualcomm HTP required", Waifu2x.isQualcommNpuAvailable())
         assumeTrue("Integer-only Qualcomm HTP required", QnnModelContexts.detectFp16Support(context) == false)
@@ -201,6 +310,10 @@ class ReaderEnhancementCompletionTest {
         width: Int = 48,
         height: Int = 64,
         skipMaxWidth: Int = 0,
+        seMode: Int = 0,
+        webtoon: Boolean = false,
+        sizedFrame: Boolean = false,
+        tile: Int = 32,
         verify: (ActivityScenario<MainActivity>, ReaderPageImageView, Long, Long, String) -> Unit,
     ) {
         val preferences = Injekt.get<ReaderPreferences>()
@@ -222,10 +335,12 @@ class ReaderEnhancementCompletionTest {
             set(preferences.realCuganNoiseLevel(), 0)
             set(preferences.realCuganScale(), 2)
             set(preferences.realCuganPrecision(), precision)
-            set(preferences.realCuganTileSize(), 32)
+            set(preferences.realCuganTileSize(), tile)
             set(preferences.realCuganSkipMaxSizeWidth(), skipMaxWidth)
             set(preferences.realCuganSkipMaxSizeHeight(), 0)
             set(preferences.inkFilter(), false)
+            set(preferences.seProfileMode(), seMode)
+            set(preferences.sePixelLimit(), 9)
             ImageEnhancementCache.init(context)
             val hash = ImageEnhancementCache.getConfigHash(preferences)
             ImageEnhancer.reset(0)
@@ -249,14 +364,26 @@ class ReaderEnhancementCompletionTest {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 val loaded = CountDownLatch(1)
                 scenario.onActivity { activity ->
-                    view = ReaderPageImageView(activity).apply {
+                    view = ReaderPageImageView(activity, isWebtoon = webtoon).apply {
                         this.mangaId = targetMangaId
                         this.chapterId = targetChapterId
                         pageIndex = 0
                         readerPage = page
                         onImageLoaded = { loaded.countDown() }
                     }
-                    activity.setContentView(view)
+                    if (webtoon) {
+                        val host = FrameLayout(activity)
+                        val scroll = ScrollView(activity)
+                        scroll.addView(view, FrameLayout.LayoutParams(240, FrameLayout.LayoutParams.WRAP_CONTENT))
+                        host.addView(scroll, FrameLayout.LayoutParams(240, 420))
+                        activity.setContentView(host)
+                    } else if (sizedFrame) {
+                        val host = FrameLayout(activity)
+                        host.addView(view, FrameLayout.LayoutParams(360, 540))
+                        activity.setContentView(host)
+                    } else {
+                        activity.setContentView(view)
+                    }
                     view!!.setImage(
                         Buffer().write(bytes),
                         false,

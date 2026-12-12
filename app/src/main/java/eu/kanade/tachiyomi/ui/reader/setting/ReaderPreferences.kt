@@ -9,6 +9,7 @@ import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import eu.kanade.tachiyomi.util.waifu2x.Waifu2x
+import eu.kanade.tachiyomi.util.waifu2x.SeProfile
 import tachiyomi.core.common.preference.Preference
 import tachiyomi.core.common.preference.PreferenceStore
 import tachiyomi.core.common.preference.getEnum
@@ -146,6 +147,12 @@ class ReaderPreferences(
     fun anime4kMode() = preferenceStore.getInt("pref_anime4k_mode", 0) // 0: Fast, 1: High, 2: Ultra
 
     fun realCuganEnabled() = preferenceStore.getBoolean("pref_realcugan_enabled", false)
+
+    fun seProfileMode() = preferenceStore.getInt("pref_se_profile_mode", 0)
+
+    fun sePixelLimit() = preferenceStore.getInt("pref_se_profile_megapixels", SeProfile.DEFAULT_MEGAPIXELS)
+
+    internal fun seProfile() = SeProfile.fromPreferences(seProfileMode().get(), sePixelLimit().get())
 
     fun enhancementDiagnosticsEnabled() = preferenceStore.getBoolean("pref_enhancement_diagnostics_enabled", false)
 

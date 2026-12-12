@@ -116,6 +116,14 @@ class PagerConfig(
             )
 
         // Real-CUGAN settings - refresh pages when changed
+        merge(
+            readerPreferences.seProfileMode().changes().drop(1),
+            readerPreferences.sePixelLimit().changes().drop(1),
+        ).onEach {
+            eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer.cancelAll("SE profile changed")
+            imagePropertyChangedListener?.invoke()
+        }.launchIn(scope)
+
         readerPreferences.realCuganEnabled().changes()
             .drop(1)
             .onEach {

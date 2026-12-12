@@ -10,6 +10,7 @@ import coil3.request.allowHardware
 import eu.kanade.tachiyomi.data.coil.chapterId
 import eu.kanade.tachiyomi.data.coil.customDecoder
 import eu.kanade.tachiyomi.data.coil.enhanced
+import eu.kanade.tachiyomi.data.coil.enhancementResolution
 import eu.kanade.tachiyomi.data.coil.diagnosticTrace
 import eu.kanade.tachiyomi.data.coil.mangaId
 import eu.kanade.tachiyomi.data.coil.pageIndex
@@ -113,6 +114,8 @@ object ImageEnhancer {
         val priority: Int, // 1 = promoted/high priority, 0 = preload
         val generation: Int,
         val seq: Int = 0,
+        val viewport: SeViewport? = null,
+        val profileConfig: String? = null,
     ) : Comparable<EnhanceRequest> {
         val cancelled = AtomicBoolean(false)
         val requeueOnCancel = AtomicBoolean(false)
@@ -217,11 +220,13 @@ object ImageEnhancer {
         pageIndex: Int,
         highPriority: Boolean,
         pageVariant: String = "",
+        viewport: SeViewport? = null,
         dataProvider: () -> Any?,
     ) {
         val requestGeneration = generation.get()
         initializeRuntime(context.applicationContext)
-        val configHash = currentConfigHash()
+        val profile = preferences.seProfile()
+        val configHash = ImageEnhancementCache.getConfigHash(preferences, viewport, profile)
         if (ImageEnhancementCache.isCached(mangaId, chapterId, pageIndex, configHash, pageVariant)) return
         if (ImageEnhancementCache.isSkipped(mangaId, chapterId, pageIndex, configHash, pageVariant)) {
             EnhancementDiagnostics.trace(mangaId, chapterId, pageIndex, pageVariant)
@@ -238,6 +243,8 @@ object ImageEnhancer {
             highPriority,
             pageVariant,
             requestGeneration,
+            viewport,
+            configHash.takeIf { profile != null },
             dataProvider,
         )
     }
@@ -253,6 +260,8 @@ object ImageEnhancer {
         highPriority: Boolean,
         pageVariant: String,
         requestGeneration: Int,
+        viewport: SeViewport?,
+        profileConfig: String?,
         dataProvider: () -> Any?,
     ) {
         if (requestGeneration != generation.get()) return
@@ -302,6 +311,8 @@ object ImageEnhancer {
             priorityLevel,
             requestGeneration,
             seqGenerator.getAndIncrement(),
+            viewport,
+            profileConfig,
         )
         req.diagnostic = EnhancementDiagnostics.trace(mangaId, chapterId, pageIndex, pageVariant, attempt = true)
         req.diagnostic?.record(DiagnosticStage.QUEUED)
@@ -552,6 +563,7 @@ object ImageEnhancer {
                 .pageIndex(req.pageIndex)
                 .pageVariant(req.pageVariant)
                 .diagnosticTrace(req.diagnostic)
+                .enhancementResolution(req.viewport, req.profileConfig)
                 .apply {
                     req.diagnostic?.let { trace ->
                         listener(onError = { _, _ -> trace.record(DiagnosticStage.FAILED, "coil_request") })
@@ -571,12 +583,15 @@ object ImageEnhancer {
             job.await()
         } catch (e: OutOfMemoryError) {
             req.diagnostic?.record(DiagnosticStage.FAILED, "out_of_memory")
-            if (req.generation == generation.get() && !req.cancelled.get()) {
+            val config = ImageEnhancementCache.getConfigHash(preferences, req.viewport)
+            if (req.generation == generation.get() && !req.cancelled.get() &&
+                (req.profileConfig == null || req.profileConfig == config)
+            ) {
                 ImageEnhancementCache.saveSkippedToCache(
                     req.mangaId,
                     req.chapterId,
                     req.pageIndex,
-                    currentConfigHash(),
+                    config,
                     req.pageVariant,
                 )
             }
@@ -604,6 +619,7 @@ object ImageEnhancer {
                         pageIndex = req.pageIndex,
                         highPriority = false,
                         pageVariant = req.pageVariant,
+                        viewport = req.viewport,
                         dataProvider = req.dataProvider,
                     )
                 }
@@ -654,11 +670,12 @@ object ImageEnhancer {
             2 -> 15
             else -> 0
         }
-        Waifu2x.updatePerformance(sleepMs, preferences.realCuganTileSize().get().coerceAtLeast(32))
-    }
-
-    private fun currentConfigHash(): String {
-        return ImageEnhancementCache.getConfigHash(preferences)
+        val tile = if (preferences.seProfile() == null) {
+            preferences.realCuganTileSize().get().coerceAtLeast(32)
+        } else {
+            SeProfile.TILE
+        }
+        Waifu2x.updatePerformance(sleepMs, tile)
     }
 
     private fun preemptActiveRequestIfBehindTarget() {

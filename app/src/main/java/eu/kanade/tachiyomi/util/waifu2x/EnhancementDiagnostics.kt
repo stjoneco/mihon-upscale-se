@@ -21,7 +21,7 @@ import java.util.UUID
 import kotlin.math.ceil
 
 internal enum class DiagnosticStage {
-    DISABLED, QUEUED, STARTED, INPUT, DEVICE_SAMPLE, DECODE_STARTED, DECODED, CONFIGURATION, ELIGIBLE,
+    DISABLED, QUEUED, STARTED, INPUT, DEVICE_SAMPLE, DECODE_STARTED, DECODED, RESOLUTION, CONFIGURATION, ELIGIBLE,
     PREPARE_STARTED, PREPARED, INIT_STARTED, INIT_FINISHED, INFER_STARTED, ENGINE,
     PROCESSED, POSTPROCESSED, WRITE_STARTED, ENCODED, SAVED, READ_STARTED, RECOVERED,
     ASSIGNED, ORIGINAL_DRAWN, ENHANCED_DRAWN, SKIPPED, CANCELLED, FAILED, STALE, UNKNOWN,
@@ -243,6 +243,8 @@ internal object EnhancementDiagnostics {
         if (active != null) return
         val session = DiagnosticSession(UUID.randomUUID().toString(), SystemClock::elapsedRealtime)
         val settings = mapOf(
+            "se_profile_mode" to prefs.seProfileMode().get().toString(),
+            "se_pixel_limit_mp" to prefs.sePixelLimit().get().toString(),
             "requested_backend" to prefs.realCuganProcessingBackend().get().toString(),
             "requested_model" to modelName(prefs.realCuganModel().get(), prefs.realEsrganStyle().get()),
             "requested_precision" to prefs.realCuganPrecision().get().toString(),

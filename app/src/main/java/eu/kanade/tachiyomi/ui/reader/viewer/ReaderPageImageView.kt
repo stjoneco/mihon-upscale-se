@@ -67,6 +67,7 @@ import eu.kanade.tachiyomi.util.waifu2x.DiagnosticStage
 import eu.kanade.tachiyomi.util.waifu2x.DiagnosticTrace
 import eu.kanade.tachiyomi.util.waifu2x.EnhancementDiagnostics
 import eu.kanade.tachiyomi.util.waifu2x.Waifu2x
+import eu.kanade.tachiyomi.util.waifu2x.SeViewport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -317,6 +318,49 @@ open class ReaderPageImageView @JvmOverloads constructor(
     private var stripRequest: Disposable? = null
 
     private var config: Config? = null
+    @Volatile private var measuredEnhancementViewport: SeViewport? = null
+
+    protected open fun enhancementSlotWidth(contentWidth: Int): Int = contentWidth
+
+    protected open fun enhancementScaleType(): Int? = config?.minimumScaleType
+
+    protected fun enhancementViewport(): SeViewport? = measuredEnhancementViewport
+
+    private fun updateEnhancementViewport() {
+        val fit = if (isWebtoon) {
+            SeViewport.Fit.WEBTOON
+        } else {
+            when (enhancementScaleType()) {
+                SCALE_TYPE_CENTER_INSIDE -> SeViewport.Fit.INSIDE
+                SubsamplingScaleImageView.SCALE_TYPE_CENTER_CROP -> SeViewport.Fit.FILL
+                SubsamplingScaleImageView.SCALE_TYPE_FIT_WIDTH -> SeViewport.Fit.WIDTH
+                SubsamplingScaleImageView.SCALE_TYPE_FIT_HEIGHT -> SeViewport.Fit.HEIGHT
+                SubsamplingScaleImageView.SCALE_TYPE_ORIGINAL_SIZE -> SeViewport.Fit.ORIGINAL
+                // Smart/custom fit depends on the initialized image/view.
+                else -> null
+            }
+        }
+        measuredEnhancementViewport = fit?.let {
+            SeViewport.capture(enhancementSlotWidth(width - paddingLeft - paddingRight), height - paddingTop - paddingBottom, it)
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val previous = measuredEnhancementViewport
+        updateEnhancementViewport()
+        if (previous == measuredEnhancementViewport || !hasDisplayedImage || !realCuganEnabled || preferences.seProfile() == null) return
+        val revision = imageRevision
+        post {
+            if (revision != imageRevision || !isVisibleOnScreen()) return@post
+            val mId = readerPage?.chapter?.chapter?.mangaId ?: mangaId
+            val cId = readerPage?.chapter?.chapter?.id ?: chapterId
+            val pIdx = readerPage?.index ?: pageIndex
+            if (pIdx < 0 || mId == -1L || cId == -1L) return@post
+            promoteEnhancementRequest()
+            startEnhancementPolling(mId, cId, pIdx, currentEnhancementConfigHash(), streamFn = originalStreamFn)
+        }
+    }
 
     private var processingJob: Job? = null
     private var processingKey: EnhancementPollKey? = null
@@ -848,7 +892,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
         return enhancementVariantOverride ?: readerPage?.enhancementKeySuffix.orEmpty()
     }
 
-    private fun currentEnhancementConfigHash(): String = ImageEnhancementCache.getConfigHash(preferences)
+    protected fun currentEnhancementConfigHash(): String = ImageEnhancementCache.getConfigHash(preferences, enhancementViewport())
 
     private fun buildEnhancementDataProvider(
         streamFn: (() -> java.io.InputStream)? = null,
@@ -888,6 +932,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
         highPriority: Boolean,
         streamFn: (() -> java.io.InputStream)? = null,
         originalData: Any? = null,
+        viewport: SeViewport? = enhancementViewport(),
     ) {
         val dataProvider = buildEnhancementDataProvider(streamFn, originalData) ?: return
         ImageEnhancer.enhanceLazy(
@@ -897,6 +942,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
             pageIndex = pIdx,
             highPriority = highPriority,
             pageVariant = enhancementVariant(),
+            viewport = viewport,
             dataProvider = dataProvider,
         )
     }
@@ -910,7 +956,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
         if (pIdx < 0 || mId == -1L || cId == -1L) return
 
         ImageEnhancementCache.init(context)
-        val configHash = ImageEnhancementCache.getConfigHash(preferences)
+        val configHash = currentEnhancementConfigHash()
         val pageVariant = enhancementVariant()
 
         if (ImageEnhancementCache.getCachedImage(mId, cId, pIdx, configHash, pageVariant) != null) return
@@ -948,6 +994,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
             pageIndex = pIdx,
             highPriority = isCurrent,
             pageVariant = enhancementVariant(),
+            viewport = enhancementViewport(),
             dataProvider = dataProvider,
         )
     }
@@ -1003,7 +1050,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
             // 1. Check cache status and update UI
             if (realCuganEnabled) {
                 ImageEnhancementCache.init(context)
-                val configHash = ImageEnhancementCache.getConfigHash(preferences)
+                val configHash = currentEnhancementConfigHash()
 
                 // Cache reads, validation and spread transforms run on IO through one observer.
                 // Selection and the first displayed frame can both arrive for the same binding.
@@ -1081,6 +1128,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
         enhancedRecoveryCount = 0
         originalStreamFn = null
         this.config = config
+        updateEnhancementViewport()
         if (drawable is Animatable) {
             prepareAnimatedImageView()
             setAnimatedImage(drawable, config)
@@ -1114,6 +1162,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
         enhancedRecoveryCount = 0
         originalStreamFn = streamFn
         this.config = config
+        updateEnhancementViewport()
         if (isAnimated) {
             prepareAnimatedImageView()
             setAnimatedImage(source, config)
@@ -1312,7 +1361,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
         }
 
         ImageEnhancementCache.init(context)
-        val configHash = ImageEnhancementCache.getConfigHash(preferences)
+        val viewport = enhancementViewport()
+        val configHash = ImageEnhancementCache.getConfigHash(preferences, viewport)
         val pageVariant = enhancementVariant()
 
         // The observer also handles an already-cached result. Never decode or transform a cached
@@ -1357,6 +1407,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
                     pageIndex = pIdx,
                     highPriority = isFocusedTarget,
                     pageVariant = pageVariant,
+                    viewport = viewport,
                     dataProvider = triggerDataProvider,
                 )
             } else {
@@ -1383,6 +1434,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
         streamFn: (() -> java.io.InputStream)? = null,
     ) {
         val key = EnhancementPollKey(imageRevision, mId, cId, pIdx, enhancementVariant(), configHash)
+        val profile = preferences.seProfile()
+        val viewport = enhancementViewport()
         if (processingKey == key && processingJob?.isActive == true) return
         processingJob?.cancel()
         processingKey = key
@@ -1397,7 +1450,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
                 // The queue may legitimately take longer than a minute for a Webtoon page
                 // split into several segments. Keep observing while this frame is attached;
                 // recycle()/detach cancels this job when it is no longer useful.
-                while (isActive) {
+                while (isActive && (profile == null || viewport == enhancementViewport())) {
                     val checkedCache = shouldCheckCache
                     if (shouldCheckCache) {
                         shouldCheckCache = false
@@ -1498,6 +1551,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
                                 highPriority = isCurrent,
                                 originalData = originalData,
                                 streamFn = streamFn,
+                                viewport = viewport,
                             )
                         } else {
                             updateStatus(context.stringResource(MR.strings.reader_status_raw))

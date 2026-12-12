@@ -10,6 +10,7 @@ import coil3.size.Size
 import coil3.size.isOriginal
 import coil3.size.pxOrElse
 import eu.kanade.tachiyomi.util.waifu2x.DiagnosticTrace
+import eu.kanade.tachiyomi.util.waifu2x.SeViewport
 
 internal inline fun Size.widthPx(scale: Scale, original: () -> Int): Int {
     return if (isOriginal) original() else width.toPx(scale)
@@ -109,3 +110,14 @@ internal fun ImageRequest.Builder.diagnosticTrace(trace: DiagnosticTrace?) = app
 
 internal val Options.diagnosticTrace: DiagnosticTrace?
     get() = getExtra(diagnosticTraceKey)
+
+private val enhancementViewportKey = Extras.Key<SeViewport?>(default = null)
+private val enhancementConfigKey = Extras.Key<String?>(default = null)
+
+internal fun ImageRequest.Builder.enhancementResolution(viewport: SeViewport?, config: String?) = apply {
+    if (viewport != null) extras[enhancementViewportKey] = viewport
+    if (config != null) extras[enhancementConfigKey] = config
+}
+
+internal val Options.enhancementViewport get() = getExtra(enhancementViewportKey)
+internal val Options.enhancementConfig get() = getExtra(enhancementConfigKey)
