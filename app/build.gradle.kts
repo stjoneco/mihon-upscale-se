@@ -165,8 +165,8 @@ android {
             abiFilters += "arm64-v8a"
         }
 
-        versionCode = 62
-        versionName = "1.3.24-se-profile"
+        versionCode = 63
+        versionName = "1.3.24-se-recovery"
         buildConfigField("int", "UPSTREAM_VERSION_CODE", "38")
 
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")

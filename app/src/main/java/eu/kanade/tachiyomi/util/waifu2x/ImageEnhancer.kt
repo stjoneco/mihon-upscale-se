@@ -3,15 +3,18 @@
 package eu.kanade.tachiyomi.util.waifu2x
 
 import android.content.Context
+import android.os.SystemClock
 import coil3.SingletonImageLoader
 import coil3.request.CachePolicy
+import coil3.request.ErrorResult
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import eu.kanade.tachiyomi.data.coil.chapterId
 import eu.kanade.tachiyomi.data.coil.customDecoder
-import eu.kanade.tachiyomi.data.coil.enhanced
-import eu.kanade.tachiyomi.data.coil.enhancementResolution
 import eu.kanade.tachiyomi.data.coil.diagnosticTrace
+import eu.kanade.tachiyomi.data.coil.enhanced
+import eu.kanade.tachiyomi.data.coil.enhancementAttempt
+import eu.kanade.tachiyomi.data.coil.enhancementResolution
 import eu.kanade.tachiyomi.data.coil.mangaId
 import eu.kanade.tachiyomi.data.coil.pageIndex
 import eu.kanade.tachiyomi.data.coil.pageVariant
@@ -42,6 +45,7 @@ object ImageEnhancer {
     // Values identify individual attempts: cancelling and retrying a page can happen
     // within the same generation while the previous attempt is still unwinding.
     private val pendingRequests = ConcurrentHashMap<String, EnhanceRequest>()
+    private val recovery = EnhancementRecovery<ImageEnhancementCache.CacheKey>()
 
     // Priority Queue order:
     // 1. Current visible primary page
@@ -115,7 +119,8 @@ object ImageEnhancer {
         val generation: Int,
         val seq: Int = 0,
         val viewport: SeViewport? = null,
-        val profileConfig: String? = null,
+        internal val configHash: String = "",
+        internal val retry: Int = 0,
     ) : Comparable<EnhanceRequest> {
         val cancelled = AtomicBoolean(false)
         val requeueOnCancel = AtomicBoolean(false)
@@ -244,7 +249,7 @@ object ImageEnhancer {
             pageVariant,
             requestGeneration,
             viewport,
-            configHash.takeIf { profile != null },
+            configHash,
             dataProvider,
         )
     }
@@ -261,7 +266,7 @@ object ImageEnhancer {
         pageVariant: String,
         requestGeneration: Int,
         viewport: SeViewport?,
-        profileConfig: String?,
+        configHash: String,
         dataProvider: () -> Any?,
     ) {
         if (requestGeneration != generation.get()) return
@@ -285,6 +290,7 @@ object ImageEnhancer {
                         "ImageEnhancer: Upgrading page $pageIndex/$pageVariant to High Priority"
                     }
                     pendingRequests.remove(requestKey, existingRequest)
+                    if (existingRequest.configHash != configHash) releaseRetry(existingRequest)
                     // Proceed to add below
                 } else {
                     // Already processing or failed to remove, skip
@@ -296,6 +302,9 @@ object ImageEnhancer {
             }
         }
 
+        val key = ImageEnhancementCache.CacheKey(mangaId, chapterId, pageIndex, configHash, pageVariant)
+        val retry = existingRequest?.takeIf { it.configHash == configHash }?.retry
+            ?: recovery.claim(key, SystemClock.elapsedRealtime()) ?: return
         if (isInitialTargetRequest) {
             initialTargetEnqueued = true
         }
@@ -312,10 +321,12 @@ object ImageEnhancer {
             requestGeneration,
             seqGenerator.getAndIncrement(),
             viewport,
-            profileConfig,
+            configHash,
+            retry,
         )
         req.diagnostic = EnhancementDiagnostics.trace(mangaId, chapterId, pageIndex, pageVariant, attempt = true)
         req.diagnostic?.record(DiagnosticStage.QUEUED)
+        if (retry > 0) req.diagnostic?.record(DiagnosticStage.RETRY, "scheduled;retries=$retry")
         pendingRequests[requestKey] = req
         queue.offer(req)
         queueSignal.trySend(Unit)
@@ -360,6 +371,7 @@ object ImageEnhancer {
     @Synchronized
     fun cancelAll(reason: String = "cancelAll", resetNative: Boolean = true) {
         generation.incrementAndGet()
+        recovery.clear()
         if (EnhancementDiagnostics.isRunning) {
             pendingRequests.values.forEach { it.diagnostic?.record(DiagnosticStage.CANCELLED, "generation_changed") }
         }
@@ -420,6 +432,71 @@ object ImageEnhancer {
             ImageEnhancementCache.isSavePending(mangaId, chapterId, pageIndex, pageVariant)
     }
 
+    internal fun recoveryGeneration(): Int = generation.get()
+
+    @Synchronized
+    internal fun recoveryStatus(key: ImageEnhancementCache.CacheKey) = recovery.status(key)
+
+    @Synchronized
+    internal fun reconsider(key: ImageEnhancementCache.CacheKey): Boolean {
+        return !hasRequest(key.mangaId, key.chapterId, key.pageIndex, key.pageVariant) &&
+            recovery.allowAgain(key)
+    }
+
+    @Synchronized
+    internal fun claimCacheReadRetry(key: ImageEnhancementCache.CacheKey, observedGeneration: Int): Boolean =
+        generation.get() == observedGeneration && recovery.claim(key, SystemClock.elapsedRealtime()) == 1
+
+    @Synchronized
+    internal fun cacheReadRecovered(key: ImageEnhancementCache.CacheKey, observedGeneration: Int) {
+        if (generation.get() == observedGeneration && recovery.resolveCacheRead(key)) {
+            EnhancementDiagnostics.trace(key.mangaId, key.chapterId, key.pageIndex, key.pageVariant)
+                ?.configured(key.configHash)?.record(DiagnosticStage.RETRY, "cache_read_recovered")
+        }
+    }
+
+    @Synchronized
+    internal fun cacheFailure(
+        key: ImageEnhancementCache.CacheKey,
+        observedGeneration: Int,
+        outcome: EnhancementOutcome,
+        reason: String,
+    ) {
+        if (generation.get() != observedGeneration) return
+        val retries = recovery.record(key, EnhancementFailure(outcome, reason), SystemClock.elapsedRealtime())
+        EnhancementDiagnostics.trace(key.mangaId, key.chapterId, key.pageIndex, key.pageVariant)
+            ?.configured(key.configHash)?.record(DiagnosticStage.OUTCOME, "${outcome.category};reason=$reason;retries=$retries")
+    }
+
+    private fun releaseRetry(req: EnhanceRequest) {
+        if (req.retry > 0 && req.generation == generation.get()) recovery.releaseCancelledRetry(req.cacheKey)
+    }
+
+    private fun complete(req: EnhanceRequest, failure: EnhancementFailure) {
+        val outcome = synchronized(this) {
+            when {
+                req.generation != generation.get() -> EnhancementOutcome.STALE
+                req.cancelled.get() -> EnhancementOutcome.CANCELLED
+                failure.reason == "native_aborted" -> EnhancementOutcome.UNKNOWN
+                else -> failure.outcome
+            }.also {
+                recovery.record(req.cacheKey, failure.copy(outcome = it), SystemClock.elapsedRealtime())
+            }
+        }
+        val reason = if (outcome == failure.outcome) failure.reason else "request_no_longer_current"
+        req.diagnostic?.configured(req.configHash)?.record(
+            DiagnosticStage.OUTCOME, "${outcome.category};reason=$reason;retries=${req.retry}",
+        )
+        if (outcome.persist) {
+            ImageEnhancementCache.saveSkippedToCache(req.cacheKey, failure) {
+                req.generation == generation.get() && !req.cancelled.get()
+            }
+        }
+        if (outcome == EnhancementOutcome.SUCCESS && req.retry > 0) {
+            req.diagnostic?.record(DiagnosticStage.RETRY, "recovered;retries=${req.retry}")
+        }
+    }
+
     @Synchronized
     fun isFocusedTarget(pageIndex: Int, pageVariant: String = ""): Boolean {
         return (pageIndex == targetPageIndex && pageVariant == targetPageVariant) ||
@@ -466,6 +543,7 @@ object ImageEnhancer {
                     it.pageVariant == pageVariant
             }
             if (removed) {
+                releaseRetry(pending)
                 pending.diagnostic?.record(DiagnosticStage.CANCELLED, "page_cancelled")
                 logcat(LogPriority.DEBUG) { "ImageEnhancer: Cancelled page $pageIndex/$pageVariant" }
             }
@@ -488,6 +566,7 @@ object ImageEnhancer {
                 !isFocusedTarget(req.pageIndex, req.pageVariant)
             ) {
                 pendingRequests.remove(req.key, req)
+                releaseRetry(req)
                 req.diagnostic?.record(DiagnosticStage.CANCELLED, "outside_preload_window")
                 logcat(LogPriority.DEBUG) {
                     "ImageEnhancer: Pruned page ${req.pageIndex}/${req.pageVariant} (reason: < $thresholdPageIndex)"
@@ -506,6 +585,7 @@ object ImageEnhancer {
                 !isFocusedTarget(req.pageIndex, req.pageVariant)
             ) {
                 pendingRequests.remove(req.key, req)
+                releaseRetry(req)
                 req.diagnostic?.record(DiagnosticStage.CANCELLED, "outside_preload_window")
                 logcat(LogPriority.DEBUG) {
                     "ImageEnhancer: Pruned page ${req.pageIndex}/${req.pageVariant} (reason: > $thresholdPageIndex)"
@@ -518,10 +598,14 @@ object ImageEnhancer {
     }
 
     private suspend fun processRequest(req: EnhanceRequest) {
+        val attempt = EnhancementAttempt(
+            isCurrent = { req.generation == generation.get() && !req.cancelled.get() },
+        ) { failure -> complete(req, failure) }
         try {
             val resetJob = synchronized(this) {
                 if (req.generation != generation.get() || pendingRequests[req.key] !== req) {
                     req.diagnostic?.record(DiagnosticStage.STALE, "obsolete_request")
+                    attempt.finish(EnhancementOutcome.STALE, "obsolete_request")
                     return
                 }
                 activeMangaId = req.mangaId
@@ -546,6 +630,7 @@ object ImageEnhancer {
             }
             val data = req.dataProvider() ?: run {
                 req.diagnostic?.record(DiagnosticStage.FAILED, "source_unavailable")
+                attempt.finish(EnhancementOutcome.TEMPORARY, "source_unavailable")
                 return
             }
             req.diagnostic?.record(DiagnosticStage.INPUT)
@@ -563,7 +648,8 @@ object ImageEnhancer {
                 .pageIndex(req.pageIndex)
                 .pageVariant(req.pageVariant)
                 .diagnosticTrace(req.diagnostic)
-                .enhancementResolution(req.viewport, req.profileConfig)
+                .enhancementResolution(req.viewport, req.configHash)
+                .enhancementAttempt(attempt)
                 .apply {
                     req.diagnostic?.let { trace ->
                         listener(onError = { _, _ -> trace.record(DiagnosticStage.FAILED, "coil_request") })
@@ -580,23 +666,32 @@ object ImageEnhancer {
                     job.cancel(CancellationException("Image enhancement request became obsolete"))
                 }
             }
-            job.await()
+            val result = job.await()
+            if (result is ErrorResult) {
+                val outcome = when (result.throwable) {
+                    is OutOfMemoryError -> EnhancementOutcome.MEMORY_PRESSURE
+                    is java.io.IOException -> EnhancementOutcome.TEMPORARY
+                    else -> EnhancementOutcome.UNKNOWN
+                }
+                attempt.finish(outcome, "coil_request")
+            }
+        } catch (e: CancellationException) {
+            attempt.finish(EnhancementOutcome.CANCELLED, "request_cancelled")
+            throw e
         } catch (e: OutOfMemoryError) {
             req.diagnostic?.record(DiagnosticStage.FAILED, "out_of_memory")
-            val config = ImageEnhancementCache.getConfigHash(preferences, req.viewport)
-            if (req.generation == generation.get() && !req.cancelled.get() &&
-                (req.profileConfig == null || req.profileConfig == config)
-            ) {
-                ImageEnhancementCache.saveSkippedToCache(
-                    req.mangaId,
-                    req.chapterId,
-                    req.pageIndex,
-                    config,
-                    req.pageVariant,
+            attempt.finish(EnhancementOutcome.MEMORY_PRESSURE, "out_of_memory")
+            logcat(LogPriority.ERROR, e) { "ImageEnhancer: Keeping original after enhancement ran out of memory" }
+        } catch (e: java.io.IOException) {
+            attempt.finish(EnhancementOutcome.TEMPORARY, "source_read")
+            throw e
+        } finally {
+            if (!attempt.saving) {
+                attempt.finish(
+                    if (req.cancelled.get()) EnhancementOutcome.CANCELLED else EnhancementOutcome.UNKNOWN,
+                    "without_result",
                 )
             }
-            logcat(LogPriority.ERROR, e) { "ImageEnhancer: Keeping original after enhancement ran out of memory" }
-        } finally {
             synchronized(this) {
                 if (activeRequest === req) {
                     activeMangaId = -1L
@@ -629,6 +724,9 @@ object ImageEnhancer {
 
     private val EnhanceRequest.key: String
         get() = requestKey(mangaId, chapterId, pageIndex, pageVariant)
+
+    private val EnhanceRequest.cacheKey get() =
+        ImageEnhancementCache.CacheKey(mangaId, chapterId, pageIndex, configHash, pageVariant)
 
     private fun requestKey(mangaId: Long, chapterId: Long, pageIndex: Int, pageVariant: String): String {
         return "${mangaId}_${chapterId}_${pageIndex}_$pageVariant"

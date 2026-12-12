@@ -19,6 +19,7 @@ import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancementCache
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
 import eu.kanade.tachiyomi.util.waifu2x.DiagnosticStage
 import eu.kanade.tachiyomi.util.waifu2x.EnhancementDiagnostics
+import eu.kanade.tachiyomi.util.waifu2x.EnhancementOutcome
 import eu.kanade.tachiyomi.util.waifu2x.SeProfile
 import eu.kanade.tachiyomi.util.waifu2x.SeResolutionPolicy
 import eu.kanade.tachiyomi.util.system.GLUtil
@@ -47,13 +48,25 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
 
     override suspend fun decode(): DecodeResult? {
         val diagnostic = options.diagnosticTrace
+        val attempt = options.enhancementAttempt
         val settings = if (options.enhanced) Injekt.get<ReaderPreferences>() else null
         val profile = settings?.seProfile()
         val viewport = options.enhancementViewport
         val requestConfig = settings?.let { ImageEnhancementCache.getConfigHash(it, viewport, profile) }
-        val staleProfile = options.enhancementConfig?.let { it != requestConfig } ?: false
-        if (staleProfile) diagnostic?.record(DiagnosticStage.STALE, "profile_configuration_changed")
-        if (!staleProfile && requestConfig != null) decodeCachedEnhancedImage(requestConfig)?.let { cachedBitmap ->
+        val staleConfig = options.enhancementConfig?.let { it != requestConfig } ?: false
+        if (staleConfig) {
+            diagnostic?.record(DiagnosticStage.STALE, "configuration_changed")
+            attempt?.finish(EnhancementOutcome.STALE, "configuration_changed")
+        }
+        var cacheReadFailed = false
+        if (!staleConfig && requestConfig != null) decodeCachedEnhancedImage(requestConfig) { outcome ->
+            diagnostic?.record(DiagnosticStage.FAILED, if (outcome == EnhancementOutcome.CACHE_INTEGRITY) "cache_invalid" else "cache_read")
+            if (outcome != EnhancementOutcome.CACHE_INTEGRITY) {
+                cacheReadFailed = true
+                attempt?.finish(outcome, "cache_read")
+            }
+        }?.let { cachedBitmap ->
+            attempt?.finish(EnhancementOutcome.SUCCESS, "cache_hit")
             return DecodeResult(
                 image = prepareForDisplay(cachedBitmap).asImage(),
                 isSampled = false,
@@ -65,7 +78,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
             var bitmap: Bitmap? = null
             var profileDecision: SeResolutionPolicy.Decision? = null
             fun sampleForProfile(width: Int, height: Int): Int? {
-                if (profile == null || staleProfile || settings?.realCuganEnabled()?.get() != true) return null
+                if (profile == null || staleConfig || cacheReadFailed || settings.realCuganEnabled().get() != true) return null
                 val decision = SeResolutionPolicy.decide(
                     SeResolutionPolicy.Size(width, height),
                     viewport,
@@ -119,7 +132,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                         val dstWidth = options.size.widthPx(options.scale) { srcWidth }
                         val dstHeight = options.size.heightPx(options.scale) { srcHeight }
 
-                        sampleSize = sampleForProfile(srcWidth, srcHeight) ?: if (decodeAtSourceResolution && !staleProfile) {
+                        sampleSize = sampleForProfile(srcWidth, srcHeight) ?: if (decodeAtSourceResolution && !staleConfig && !cacheReadFailed) {
                             1
                         } else {
                             DecodeUtils.calculateInSampleSize(
@@ -154,7 +167,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                             val dstWidth = options.size.widthPx(options.scale) { srcWidth }
                             val dstHeight = options.size.heightPx(options.scale) { srcHeight }
 
-                            sampleSize = sampleForProfile(srcWidth, srcHeight) ?: if (decodeAtSourceResolution && !staleProfile) {
+                            sampleSize = sampleForProfile(srcWidth, srcHeight) ?: if (decodeAtSourceResolution && !staleConfig && !cacheReadFailed) {
                                 1
                             } else {
                                 DecodeUtils.calculateInSampleSize(
@@ -181,6 +194,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                     }
                 }
                 if (bitmap == null) {
+                    attempt?.finish(EnhancementOutcome.UNKNOWN, "decode_failed")
                     diagnostic?.record(DiagnosticStage.FAILED, "decode_failed")
                     logcat(LogPriority.ERROR) { "TachiyomiImageDecoder: Failed to decode bitmap via all methods" }
                     return@use null
@@ -193,7 +207,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                 }
 
                 // --- Enhancement Integration ---
-                if (settings != null && requestConfig != null && !staleProfile) {
+                if (settings != null && requestConfig != null && !staleConfig && !cacheReadFailed) {
                     val preferences = settings
                     if (preferences.realCuganEnabled().get()) {
                         val mangaId = options.mangaId
@@ -230,7 +244,13 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                 }
                                 try {
                                     diagnostic?.record(DiagnosticStage.READ_STARTED, "coil_decode")
-                                    val cachedBitmap = ImageEnhancementCache.decodeCachedImage(cachedFile)
+                                    val cachedBitmap = ImageEnhancementCache.decodeCachedImage(cachedFile) { outcome ->
+                                        diagnostic?.record(DiagnosticStage.FAILED, if (outcome == EnhancementOutcome.CACHE_INTEGRITY) "cache_invalid" else "cache_read")
+                                        if (outcome != EnhancementOutcome.CACHE_INTEGRITY) {
+                                            cacheReadFailed = true
+                                            attempt?.finish(outcome, "cache_read")
+                                        }
+                                    }
                                     if (cachedBitmap != null && ImageEnhancementCache.isDisplayable(cachedBitmap)) {
                                         diagnostic?.record(
                                             DiagnosticStage.RECOVERED, "coil_decode", cachedBitmap.width, cachedBitmap.height,
@@ -238,19 +258,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                         bitmap.recycle()
                                         bitmap = cachedBitmap
                                         usedCache = true
-                                    } else {
-                                        diagnostic?.record(DiagnosticStage.FAILED, "cache_invalid")
-                                        cachedBitmap?.recycle()
-                                        ImageEnhancementCache.removeCachedImage(
-                                            mangaId,
-                                            chapterId,
-                                            pageIndex,
-                                            configHash,
-                                            pageVariant,
-                                        )
-                                        logcat(LogPriority.WARN) {
-                                            "TachiyomiImageDecoder: Removed invalid enhanced cache for page $pageIndex/$pageVariant"
-                                        }
+                                        attempt?.finish(EnhancementOutcome.SUCCESS, "cache_hit")
                                     }
                                 } catch (e: Exception) {
                                     diagnostic?.record(DiagnosticStage.FAILED, "cache_decode")
@@ -260,7 +268,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                 }
                             }
 
-                            if (!usedCache) {
+                            if (!usedCache && !cacheReadFailed) {
                                 logcat(LogPriority.DEBUG) {
                                     "TachiyomiImageDecoder: Page $pageIndex/$pageVariant NOT in cache or decode failed, processing..."
                                 }
@@ -279,7 +287,17 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                     val planned = profileDecision
                                     var shouldSkipEnhancement = profile != null && planned?.output == null
                                     if (shouldSkipEnhancement) {
-                                        diagnostic?.record(DiagnosticStage.SKIPPED, planned?.reason ?: "source_dimensions_unknown")
+                                        currentCoroutineContext().ensureActive()
+                                        val reason = planned?.reason ?: "source_dimensions_unknown"
+                                        val outcome = when (reason) {
+                                            "adequate_resolution", "pixel_limit", "texture_limit" -> EnhancementOutcome.DELIBERATE_SKIP
+                                            "memory_budget" -> EnhancementOutcome.MEMORY_PRESSURE
+                                            else -> EnhancementOutcome.UNKNOWN
+                                        }
+                                        diagnostic?.record(
+                                            if (outcome.persist) DiagnosticStage.SKIPPED else DiagnosticStage.FAILED, reason,
+                                        )
+                                        attempt?.finish(outcome, reason)
                                     }
 
                                     val exceedsSkipLimit =
@@ -287,17 +305,12 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                             (skipMaxHeight > 0 && bitmap.height > skipMaxHeight)
 
                                     if (profile == null && exceedsSkipLimit) {
+                                        currentCoroutineContext().ensureActive()
                                         diagnostic?.record(DiagnosticStage.SKIPPED, "resolution_threshold")
                                         logcat(LogPriority.DEBUG) {
                                             "TachiyomiImageDecoder: Skipping enhancement for page $pageIndex - source ${bitmap.width}x${bitmap.height} exceeds max resolution ${skipMaxWidth}x$skipMaxHeight"
                                         }
-                                        ImageEnhancementCache.saveSkippedToCache(
-                                            mangaId,
-                                            chapterId,
-                                            pageIndex,
-                                            configHash,
-                                            pageVariant,
-                                        )
+                                        attempt?.finish(EnhancementOutcome.DELIBERATE_SKIP, "resolution_threshold")
                                         shouldSkipEnhancement = true
                                     }
 
@@ -343,7 +356,9 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                     if (processingBackend != Waifu2x.PROCESSING_BACKEND_VULKAN &&
                                         !Waifu2x.isQualcommNpuModelSupported(model, effectiveScale)
                                     ) {
+                                        currentCoroutineContext().ensureActive()
                                         diagnostic?.record(DiagnosticStage.SKIPPED, "backend_model_incompatible")
+                                        attempt?.finish(EnhancementOutcome.INCOMPATIBLE, "backend_model_incompatible")
                                         shouldSkipEnhancement = true
                                     }
                                     if (effectiveScale != scale) {
@@ -391,9 +406,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                         }
                                         // --- End Resolution Limits / Prescale ---
 
-                                        if (shouldSkipEnhancement) {
-                                            markEnhancementSkipped(configHash)
-                                        } else {
+                                        if (!shouldSkipEnhancement) {
                                             currentCoroutineContext().ensureActive()
                                             diagnostic?.record(
                                                 DiagnosticStage.PREPARED, width = enhancementInput.width, height = enhancementInput.height,
@@ -462,7 +475,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                                 }
                                             }
                                             diagnostic?.record(DiagnosticStage.INIT_FINISHED, if (initialized) "ready" else "failed")
-                                            val observation = diagnostic?.let { IntArray(5) { -1 } }
+                                            val observation = if (diagnostic != null || attempt != null) IntArray(5) { -1 } else null
                                             val processed = if (initialized) {
                                                 currentCoroutineContext().ensureActive()
                                                 ImageEnhancer.updateProcessingPhase(
@@ -500,7 +513,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                                     4 -> "Vulkan fused"
                                                     else -> "unknown"
                                                 }
-                                                diagnostic.record(
+                                                diagnostic?.record(
                                                     DiagnosticStage.ENGINE,
                                                     "$engine;precision=${observation[1]};fp16_storage_enabled=${observation[2]};" +
                                                         "fp16_arithmetic_enabled=${observation[3]};native_status=${observation[4]}",
@@ -559,8 +572,9 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
 
                                                     if (target != null && (target.width != result.width || target.height != result.height)) {
                                                         diagnostic?.record(DiagnosticStage.FAILED, "target_resize_unavailable")
-                                                        markEnhancementSkipped(configHash)
+                                                        attempt?.finish(EnhancementOutcome.UNKNOWN, "target_resize_unavailable")
                                                     } else if (ImageEnhancementCache.isDisplayable(result)) {
+                                                        currentCoroutineContext().ensureActive()
                                                         // enqueueSaveToCache owns the bitmap once invoked, even if suspended or rejected.
                                                         ownsResult = false
                                                         diagnostic?.record(
@@ -581,6 +595,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                                             result,
                                                             pageVariant,
                                                             diagnostic,
+                                                            attempt,
                                                         )
                                                         if (queued) {
                                                             logcat(LogPriority.DEBUG) {
@@ -594,6 +609,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                                         }
                                                     } else {
                                                         diagnostic?.record(DiagnosticStage.FAILED, "result_not_displayable")
+                                                        attempt?.finish(EnhancementOutcome.UNKNOWN, "result_not_displayable")
                                                         logcat(LogPriority.ERROR) {
                                                             "TachiyomiImageDecoder: Page $pageIndex/$pageVariant produced a nearly transparent result, keeping original image"
                                                         }
@@ -606,30 +622,32 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                                     }
                                                 }
                                             } else {
-                                                // A cancelled native call also returns null. Only remember a real
-                                                // initialization/inference failure, so polling cannot retry it forever.
                                                 currentCoroutineContext().ensureActive()
-                                                diagnostic?.let {
-                                                    val failure = when {
-                                                        !initialized && processingBackend == Waifu2x.PROCESSING_BACKEND_QUALCOMM_NPU &&
-                                                            !Waifu2x.isQualcommNpuAvailable() -> "backend_unavailable"
-                                                        !initialized && processingBackend == Waifu2x.PROCESSING_BACKEND_MEDIATEK_NPU &&
-                                                            !eu.kanade.tachiyomi.util.mediatek.MediaTekNpu.isDeviceSupported() -> "backend_unavailable"
-                                                        !initialized -> "model_initialization_or_assets"
-                                                        else -> when (observation?.get(4)) {
-                                                            -2 -> "native_model_missing"
-                                                            -3 -> "jni_bitmap"
-                                                            -4 -> "native_out_of_memory"
-                                                            -5 -> "native_aborted"
-                                                            else -> "native_inference_or_output"
-                                                        }
+                                                val failure = when {
+                                                    !initialized && processingBackend == Waifu2x.PROCESSING_BACKEND_QUALCOMM_NPU &&
+                                                        !Waifu2x.isQualcommNpuAvailable() -> "backend_unavailable"
+                                                    !initialized && processingBackend == Waifu2x.PROCESSING_BACKEND_MEDIATEK_NPU &&
+                                                        !eu.kanade.tachiyomi.util.mediatek.MediaTekNpu.isDeviceSupported() -> "backend_unavailable"
+                                                    !initialized -> "model_initialization_or_assets"
+                                                    else -> when (observation?.get(4)) {
+                                                        -2 -> "native_model_missing"
+                                                        -3 -> "jni_bitmap"
+                                                        -4 -> "native_out_of_memory"
+                                                        -5 -> "native_aborted"
+                                                        else -> "native_inference_or_output"
                                                     }
-                                                    it.record(
-                                                        if (failure == "native_aborted") DiagnosticStage.CANCELLED else DiagnosticStage.FAILED,
-                                                        failure,
-                                                    )
                                                 }
-                                                markEnhancementSkipped(configHash)
+                                                val outcome = when (failure) {
+                                                    "backend_unavailable" -> EnhancementOutcome.INCOMPATIBLE
+                                                    "native_out_of_memory" -> EnhancementOutcome.MEMORY_PRESSURE
+                                                    "native_aborted" -> EnhancementOutcome.CANCELLED
+                                                    else -> EnhancementOutcome.UNKNOWN
+                                                }
+                                                diagnostic?.record(
+                                                    if (outcome == EnhancementOutcome.CANCELLED) DiagnosticStage.CANCELLED else DiagnosticStage.FAILED,
+                                                    failure,
+                                                )
+                                                attempt?.finish(outcome, failure)
                                                 logcat(LogPriority.WARN) {
                                                     "TachiyomiImageDecoder: Enhancement unavailable for page $pageIndex/$pageVariant; keeping original"
                                                 }
@@ -646,7 +664,10 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                     throw e
                                 } catch (e: Exception) {
                                     diagnostic?.record(DiagnosticStage.FAILED, "enhancement_exception")
-                                    markEnhancementSkipped(configHash)
+                                    attempt?.finish(
+                                        if (e is java.io.IOException) EnhancementOutcome.TEMPORARY else EnhancementOutcome.UNKNOWN,
+                                        "enhancement_exception",
+                                    )
                                     logcat(LogPriority.ERROR, e) {
                                         "TachiyomiImageDecoder: Failed to enhance image on-the-fly"
                                     }
@@ -655,6 +676,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                         }
                     } else {
                         diagnostic?.record(DiagnosticStage.DISABLED)
+                        attempt?.finish(EnhancementOutcome.CANCELLED, "enhancement_disabled")
                     }
                 }
                 // --- End Enhancement Integration ---
@@ -667,20 +689,26 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                 ).also { bitmap = null } // Ownership passes to Coil.
             } catch (e: CancellationException) {
                 diagnostic?.record(DiagnosticStage.CANCELLED, "decode_cancelled")
+                attempt?.finish(EnhancementOutcome.CANCELLED, "decode_cancelled")
                 throw e
             } catch (e: Exception) {
                 diagnostic?.record(DiagnosticStage.FAILED, "decode_exception")
+                attempt?.finish(
+                    if (e is java.io.IOException) EnhancementOutcome.TEMPORARY else EnhancementOutcome.UNKNOWN,
+                    "decode_exception",
+                )
                 logcat(LogPriority.ERROR, e) { "TachiyomiImageDecoder: Critical failure during decode" }
                 null
             } catch (e: OutOfMemoryError) {
                 diagnostic?.record(DiagnosticStage.FAILED, "out_of_memory")
-                if (!staleProfile && requestConfig != null) markEnhancementSkipped(requestConfig)
+                attempt?.finish(EnhancementOutcome.MEMORY_PRESSURE, "out_of_memory")
                 logcat(LogPriority.ERROR, e) {
                     "TachiyomiImageDecoder: Not enough memory; keeping original reader image"
                 }
                 null
             } catch (e: LinkageError) {
                 diagnostic?.record(DiagnosticStage.FAILED, "jni_linkage")
+                attempt?.finish(EnhancementOutcome.UNKNOWN, "jni_linkage")
                 throw e
             } finally {
                 bitmap?.let { if (!it.isRecycled) it.recycle() }
@@ -688,18 +716,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
         }
     }
 
-    private fun markEnhancementSkipped(configHash: String) {
-        if (!options.enhanced || options.mangaId == -1L || options.chapterId == -1L || options.pageIndex < 0) return
-        ImageEnhancementCache.saveSkippedToCache(
-            options.mangaId,
-            options.chapterId,
-            options.pageIndex,
-            configHash,
-            options.pageVariant,
-        )
-    }
-
-    private fun decodeCachedEnhancedImage(configHash: String): Bitmap? {
+    private fun decodeCachedEnhancedImage(configHash: String, onFailure: (EnhancementOutcome) -> Unit): Bitmap? {
         if (!options.enhanced) return null
 
         val mangaId = options.mangaId
@@ -723,7 +740,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
         val diagnostic = options.diagnosticTrace
         diagnostic?.configured(configHash)
         diagnostic?.record(DiagnosticStage.READ_STARTED, "coil_decode")
-        val cachedBitmap = ImageEnhancementCache.decodeCachedImage(cachedFile)
+        val cachedBitmap = ImageEnhancementCache.decodeCachedImage(cachedFile, onFailure)
         if (cachedBitmap != null && ImageEnhancementCache.isDisplayable(cachedBitmap)) {
             diagnostic?.record(DiagnosticStage.RECOVERED, "coil_decode", cachedBitmap.width, cachedBitmap.height)
             logcat(LogPriority.DEBUG) {
@@ -733,14 +750,6 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
         }
 
         cachedBitmap?.recycle()
-        diagnostic?.record(DiagnosticStage.FAILED, "cache_invalid")
-        ImageEnhancementCache.removeCachedImage(
-            mangaId,
-            chapterId,
-            pageIndex,
-            configHash,
-            options.pageVariant,
-        )
         return null
     }
 

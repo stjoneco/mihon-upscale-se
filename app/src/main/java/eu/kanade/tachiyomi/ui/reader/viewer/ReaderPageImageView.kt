@@ -66,6 +66,8 @@ import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
 import eu.kanade.tachiyomi.util.waifu2x.DiagnosticStage
 import eu.kanade.tachiyomi.util.waifu2x.DiagnosticTrace
 import eu.kanade.tachiyomi.util.waifu2x.EnhancementDiagnostics
+import eu.kanade.tachiyomi.util.waifu2x.EnhancementOutcome
+import eu.kanade.tachiyomi.util.waifu2x.EnhancementRecovery
 import eu.kanade.tachiyomi.util.waifu2x.Waifu2x
 import eu.kanade.tachiyomi.util.waifu2x.SeViewport
 import kotlinx.coroutines.CancellationException
@@ -307,6 +309,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
     private var hasDisplayedImage = false
     private var pendingInitialEnhancement: (() -> Unit)? = null
     private var currentCachedFile: java.io.File? = null
+    private var currentCacheStamp: ImageEnhancementCache.FileStamp? = null
+    private var currentCacheKey: ImageEnhancementCache.CacheKey? = null
     private var originalStreamFn: (() -> java.io.InputStream)? = null
     private var enhancedRecoveryCount = 0
     private val statusUpdateVersion = AtomicInteger()
@@ -419,13 +423,16 @@ open class ReaderPageImageView @JvmOverloads constructor(
         }
     }
 
-    private fun updateStatus(text: String?) {
+    private fun updateStatus(text: String?, retry: (() -> Unit)? = null) {
         val version = statusUpdateVersion.incrementAndGet()
         val revision = imageRevision
         val applyStatus = Runnable {
             // An older poll may still be posted when a new status or binding arrives.
             if (version == statusUpdateVersion.get() && revision == imageRevision) {
                 statusView.updateEnhancementStatus(text.takeIf { !suppressDefaultStatus && realCuganShowStatus })
+                val retryVisible = retry != null && statusView.isVisible
+                statusView.setOnClickListener(if (retryVisible) View.OnClickListener { retry() } else null)
+                statusView.isClickable = retryVisible
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) applyStatus.run() else post(applyStatus)
@@ -506,8 +513,13 @@ open class ReaderPageImageView @JvmOverloads constructor(
             { stream().use { Buffer().readFrom(it) } }
         }
         val revision = imageRevision
-        val retryEnhancement = enhancedRecoveryCount++ == 0
+        val stamp = currentCacheStamp
+        val cachedKey = currentCacheKey
+        val recoveryGeneration = ImageEnhancer.recoveryGeneration()
+        val mayRetry = enhancedRecoveryCount++ == 0
         currentCachedFile = null
+        currentCacheStamp = null
+        currentCacheKey = null
         diagnosticUnknown = true
         currentLoadedUri = null
         processingJob?.cancel()
@@ -520,7 +532,20 @@ open class ReaderPageImageView @JvmOverloads constructor(
         isSettingProcessedImage = false
         logcat(LogPriority.WARN, error) { "ReaderPageImageView: Restoring original after enhanced cache load failed" }
         viewScope.launchIO {
-            ImageEnhancementCache.discardCachedImage(file)
+            val memoryPressure = error is OutOfMemoryError
+            val removed = !memoryPressure && stamp != null && ImageEnhancementCache.discardRenderedImage(file, stamp)
+            if (cachedKey != null) {
+                ImageEnhancer.cacheFailure(
+                    cachedKey,
+                    recoveryGeneration,
+                    when {
+                        memoryPressure -> EnhancementOutcome.MEMORY_PRESSURE
+                        removed -> EnhancementOutcome.CACHE_INTEGRITY
+                        else -> EnhancementOutcome.UNKNOWN
+                    },
+                    if (removed) "visual_cache_invalidated" else "visual_replacement_failed",
+                )
+            }
             val original = try {
                 originalFactory() ?: throw IllegalStateException("Original image is unavailable")
             } catch (e: Exception) {
@@ -532,10 +557,24 @@ open class ReaderPageImageView @JvmOverloads constructor(
                     original.close()
                     return@withUIContext
                 }
-                prepareNonAnimatedImageView()
                 resetDiagnosticDisplay()
-                setNonAnimatedImage(original, displayConfig, originalStreamFn, allowEnhancement = retryEnhancement)
-                if (!retryEnhancement) updateStatus(context.stringResource(MR.strings.reader_status_raw))
+                if (isWebtoon) {
+                    prepareStripImageView()
+                    setStripImage(original, displayConfig)
+                } else {
+                    prepareNonAnimatedImageView()
+                    setNonAnimatedImage(original, displayConfig, originalStreamFn, allowEnhancement = false)
+                }
+                if (mayRetry && cachedKey != null && realCuganEnabled &&
+                    cachedKey.configHash == currentEnhancementConfigHash() && cachedKey.pageVariant == enhancementVariant()
+                ) {
+                    startEnhancementPolling(
+                        cachedKey.mangaId, cachedKey.chapterId, cachedKey.pageIndex, cachedKey.configHash,
+                        streamFn = originalStreamFn,
+                    )
+                } else {
+                    updateStatus(context.stringResource(MR.strings.reader_status_raw))
+                }
             }
         }
         return true
@@ -808,6 +847,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
         file: java.io.File,
         transformedSource: BufferedSource,
         forceRefresh: Boolean = false,
+        stamp: ImageEnhancementCache.FileStamp? = null,
+        cacheKey: ImageEnhancementCache.CacheKey? = null,
     ) {
         val cachedConfig = file.name.substringAfter('_').removeSuffix(".webp")
         val currentConfig = currentEnhancementConfigHash()
@@ -822,6 +863,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
             return
         }
         currentCachedFile = file
+        currentCacheStamp = stamp
+        currentCacheKey = cacheKey
         updateStatus(context.stringResource(MR.strings.reader_status_processed))
 
         processedSwapView?.let { pendingView ->
@@ -875,6 +918,9 @@ open class ReaderPageImageView @JvmOverloads constructor(
                 pageView?.alpha = 0f
             } else {
                 diagnosticTrace()?.record(DiagnosticStage.FAILED, "replacement_preview_decode")
+                cacheKey?.let {
+                    ImageEnhancer.cacheFailure(it, ImageEnhancer.recoveryGeneration(), EnhancementOutcome.UNKNOWN, "replacement_preview_decode")
+                }
                 pageView?.alpha = 1f
                 enhancedOverlay.animate().cancel()
                 enhancedOverlay.setImageBitmap(null)
@@ -882,6 +928,11 @@ open class ReaderPageImageView @JvmOverloads constructor(
                 enhancedBitmap?.recycle()
                 enhancedBitmap = null
                 isSettingProcessedImage = false
+                currentCachedFile = null
+                currentCacheStamp = null
+                currentCacheKey = null
+                updateStatus(context.stringResource(MR.strings.reader_status_raw))
+                return
             }
         }
         currentLoadedUri = uriString
@@ -933,8 +984,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
         streamFn: (() -> java.io.InputStream)? = null,
         originalData: Any? = null,
         viewport: SeViewport? = enhancementViewport(),
-    ) {
-        val dataProvider = buildEnhancementDataProvider(streamFn, originalData) ?: return
+    ): Boolean {
+        val dataProvider = buildEnhancementDataProvider(streamFn, originalData) ?: return false
         ImageEnhancer.enhanceLazy(
             context = context.applicationContext,
             mangaId = mId,
@@ -945,6 +996,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
             viewport = viewport,
             dataProvider = dataProvider,
         )
+        return true
     }
 
     fun promoteEnhancementRequest(highPriority: Boolean = true) {
@@ -963,68 +1015,6 @@ open class ReaderPageImageView @JvmOverloads constructor(
         if (ImageEnhancementCache.isSkipped(mId, cId, pIdx, configHash, pageVariant)) return
 
         enqueueEnhancement(mId, cId, pIdx, highPriority)
-    }
-
-    private fun requeueEnhancement(
-        mId: Long,
-        cId: Long,
-        pIdx: Int,
-        triggerData: Any?,
-        streamFn: (() -> java.io.InputStream)? = null,
-        forceCurrentPage: Boolean = false,
-    ) {
-        val dataProvider = buildEnhancementDataProvider(streamFn, triggerData)
-
-        if (dataProvider == null) {
-            logcat(LogPriority.WARN) {
-                "ReaderPageImageView: Unable to re-enqueue page $pIdx because source data is unavailable"
-            }
-            return
-        }
-
-        val isCurrent = forceCurrentPage || pIdx == currentGlobalPageIndex || pIdx == ImageEnhancer.targetPageIndex
-        logcat(LogPriority.WARN) {
-            "ReaderPageImageView: Re-enqueueing page $pIdx after invalid enhanced cache (current=$isCurrent)"
-        }
-
-        ImageEnhancer.enhanceLazy(
-            context = context.applicationContext,
-            mangaId = mId,
-            chapterId = cId,
-            pageIndex = pIdx,
-            highPriority = isCurrent,
-            pageVariant = enhancementVariant(),
-            viewport = enhancementViewport(),
-            dataProvider = dataProvider,
-        )
-    }
-
-    private suspend fun healInvalidEnhancedCache(
-        mId: Long,
-        cId: Long,
-        pIdx: Int,
-        configHash: String,
-        triggerData: Any?,
-        streamFn: (() -> java.io.InputStream)? = null,
-        forceCurrentPage: Boolean = false,
-    ) {
-        val pageVariant = enhancementVariant()
-        val removed = ImageEnhancementCache.removeCachedImage(mId, cId, pIdx, configHash, pageVariant)
-        logcat(if (removed) LogPriority.WARN else LogPriority.ERROR) {
-            "ReaderPageImageView: Invalid enhanced cache for page $pIdx/$pageVariant removed=$removed"
-        }
-
-        withUIContext {
-            pageView?.alpha = 1f
-            enhancedOverlay.setImageBitmap(null)
-            enhancedOverlay.isVisible = false
-            enhancedBitmap?.recycle()
-            enhancedBitmap = null
-            isSettingProcessedImage = false
-            updateStatus(context.stringResource(MR.strings.reader_status_processing))
-        }
-
-        requeueEnhancement(mId, cId, pIdx, triggerData, streamFn, forceCurrentPage)
     }
 
     @CallSuper
@@ -1127,6 +1117,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
         currentCachedFile = null
         enhancedRecoveryCount = 0
         originalStreamFn = null
+        currentCacheStamp = null
+        currentCacheKey = null
         this.config = config
         updateEnhancementViewport()
         if (drawable is Animatable) {
@@ -1145,6 +1137,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
         streamFn: (() -> java.io.InputStream)? = null,
         diagnosticInitialEnhanced: Boolean = false,
         diagnosticInitialConfig: String? = null,
+        initialCache: ImageEnhancementCache.DisplayedCache? = null,
     ) {
         resetDiagnosticDisplay(diagnosticInitialEnhanced)
         diagnosticDisplayConfig = diagnosticInitialConfig
@@ -1158,7 +1151,9 @@ open class ReaderPageImageView @JvmOverloads constructor(
         hasDisplayedImage = false
         pendingInitialEnhancement = null
         processingJob?.cancel()
-        currentCachedFile = null
+        currentCachedFile = initialCache?.file
+        currentCacheStamp = initialCache?.stamp
+        currentCacheKey = initialCache?.key
         enhancedRecoveryCount = 0
         originalStreamFn = streamFn
         this.config = config
@@ -1184,6 +1179,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
         pendingInitialEnhancement = null
         updateStatus(null)
         currentCachedFile = null
+        currentCacheStamp = null
+        currentCacheKey = null
         originalStreamFn = null
         clearProcessedSwapView()
         pageView?.let {
@@ -1373,9 +1370,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
         }
 
         if (ImageEnhancementCache.isSkipped(mId, cId, pIdx, configHash, pageVariant)) {
-            diagnosticTrace()?.record(DiagnosticStage.SKIPPED, "existing_marker")
-            logcat(LogPriority.DEBUG) { "ReaderPageImageView: Page $pIdx marked as skipped, showing RAW" }
-            updateStatus(context.stringResource(MR.strings.reader_status_raw))
+            startEnhancementPolling(mId, cId, pIdx, configHash, originalData, streamFn)
             return
         }
 
@@ -1434,6 +1429,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
         streamFn: (() -> java.io.InputStream)? = null,
     ) {
         val key = EnhancementPollKey(imageRevision, mId, cId, pIdx, enhancementVariant(), configHash)
+        val cacheKey = ImageEnhancementCache.CacheKey(mId, cId, pIdx, configHash, key.pageVariant)
+        val observedGeneration = ImageEnhancer.recoveryGeneration()
         val profile = preferences.seProfile()
         val viewport = enhancementViewport()
         if (processingKey == key && processingJob?.isActive == true) return
@@ -1441,27 +1438,74 @@ open class ReaderPageImageView @JvmOverloads constructor(
         processingKey = key
         processingJob = viewScope.launchIO {
             val pageVariant = key.pageVariant
+            fun bindingIsCurrent() = key.revision == imageRevision && key.pageVariant == enhancementVariant() &&
+                observedGeneration == ImageEnhancer.recoveryGeneration() &&
+                configHash == currentEnhancementConfigHash() && realCuganEnabled
+
+            fun offerManualRetry(status: EnhancementRecovery.Status) {
+                EnhancementDiagnostics.trace(mId, cId, pIdx, pageVariant)?.configured(configHash)
+                    ?.record(DiagnosticStage.RETRY, "automatic_rejected;reason=${status.failure.reason};retries=${status.retries}")
+                if (status.failure.outcome.persist || status.failure.reason == "recovery_capacity") {
+                    updateStatus(context.stringResource(MR.strings.reader_status_raw))
+                    return
+                }
+                updateStatus(context.stringResource(MR.strings.reader_retry_enhancement)) {
+                    if (bindingIsCurrent() && ImageEnhancer.reconsider(cacheKey)) {
+                        processingJob?.cancel()
+                        startEnhancementPolling(mId, cId, pIdx, configHash, originalData, streamFn)
+                    }
+                }
+            }
             val cacheEvents = ImageEnhancementCache.events
                 .filter { it.affects(mId, cId, pIdx, configHash, pageVariant) }
                 .produceIn(this)
             try {
                 var wasEnhancing = false
                 var shouldCheckCache = true
+                var initialSubmissionAttempted = false
+                fun isRelevant(): Boolean {
+                    val current = currentGlobalPageIndex
+                    return pIdx in current..(current + preloadSize)
+                }
                 // The queue may legitimately take longer than a minute for a Webtoon page
                 // split into several segments. Keep observing while this frame is attached;
                 // recycle()/detach cancels this job when it is no longer useful.
-                while (isActive && (profile == null || viewport == enhancementViewport())) {
+                while (isActive && observedGeneration == ImageEnhancer.recoveryGeneration() &&
+                    (profile == null || viewport == enhancementViewport())
+                ) {
                     val checkedCache = shouldCheckCache
                     if (shouldCheckCache) {
                         shouldCheckCache = false
                         if (ImageEnhancementCache.isSkipped(mId, cId, pIdx, configHash, pageVariant)) {
-                            EnhancementDiagnostics.trace(mId, cId, pIdx, pageVariant)
-                                ?.record(DiagnosticStage.SKIPPED, "existing_marker")
+                            EnhancementDiagnostics.trace(mId, cId, pIdx, pageVariant)?.let { trace ->
+                                val marker = ImageEnhancementCache.skipReason(cacheKey)
+                                trace.configured(configHash).record(
+                                    DiagnosticStage.SKIPPED,
+                                    "existing_marker;category=${marker?.outcome?.category};reason=${marker?.reason};retry=not_allowed",
+                                )
+                            }
                             withUIContext { updateStatus(context.stringResource(MR.strings.reader_status_raw)) }
                             return@launchIO
                         }
                         val file = ImageEnhancementCache.getCachedImage(mId, cId, pIdx, configHash, pageVariant)
                         if (file != null) {
+                            val readStatus = ImageEnhancer.recoveryStatus(cacheKey)?.takeIf {
+                                when (it.failure.reason) {
+                                    "viewer_cache_read", "viewer_cache_out_of_memory", "visual_replacement_failed" -> true
+                                    else -> false
+                                }
+                            }
+                            if (readStatus != null) {
+                                if (!readStatus.canRetry) {
+                                    offerManualRetry(readStatus)
+                                    return@launchIO
+                                }
+                                delay((readStatus.readyAt - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                                if (!bindingIsCurrent() || !isRelevant() ||
+                                    !ImageEnhancer.claimCacheReadRetry(cacheKey, observedGeneration)
+                                ) return@launchIO
+                            }
+                            val stamp = ImageEnhancementCache.fileStamp(file)
                             val alreadyDisplayed = withUIContext {
                                 if (key.revision == imageRevision && currentLoadedUri == file.toURI().toString()) {
                                     updateStatus(context.stringResource(MR.strings.reader_status_processed))
@@ -1479,10 +1523,12 @@ open class ReaderPageImageView @JvmOverloads constructor(
                             diagnostic?.record(DiagnosticStage.READ_STARTED, "viewer_cache")
                             val transformedSource = enhancedImageSourceFactory?.invoke(file)
                             if (transformedSource != null) {
+                                ImageEnhancer.cacheReadRecovered(cacheKey, observedGeneration)
                                 diagnostic?.record(DiagnosticStage.RECOVERED, "viewer_transformed")
                                 withUIContext {
-                                    if (key.revision == imageRevision) {
-                                        setProcessedSource(file, transformedSource = transformedSource)
+                                    if (bindingIsCurrent()) {
+                                        // A composed image can fail independently of this cache file.
+                                        setProcessedSource(file, transformedSource = transformedSource, cacheKey = cacheKey)
                                     } else {
                                         diagnostic?.record(DiagnosticStage.STALE, "viewer_revision_changed")
                                         transformedSource.close()
@@ -1491,13 +1537,15 @@ open class ReaderPageImageView @JvmOverloads constructor(
                                 return@launchIO
                             }
 
-                            val source = ImageEnhancementCache.readCachedImage(file)
+                            var readFailure: EnhancementOutcome? = null
+                            val source = ImageEnhancementCache.readCachedImage(file) { readFailure = it }
 
                             if (source != null) {
+                                ImageEnhancer.cacheReadRecovered(cacheKey, observedGeneration)
                                 diagnostic?.record(DiagnosticStage.RECOVERED, "viewer_cache")
                                 withUIContext {
-                                    if (key.revision == imageRevision) {
-                                        setProcessedSource(file, transformedSource = source)
+                                    if (bindingIsCurrent()) {
+                                        setProcessedSource(file, transformedSource = source, stamp = stamp, cacheKey = cacheKey)
                                     } else {
                                         diagnostic?.record(DiagnosticStage.STALE, "viewer_revision_changed")
                                         source.close()
@@ -1506,15 +1554,23 @@ open class ReaderPageImageView @JvmOverloads constructor(
                                 return@launchIO
                             } else {
                                 diagnostic?.record(DiagnosticStage.FAILED, "viewer_cache_invalid_or_unreadable")
-                                healInvalidEnhancedCache(
-                                    mId = mId,
-                                    cId = cId,
-                                    pIdx = pIdx,
-                                    configHash = configHash,
-                                    triggerData = originalData,
-                                    streamFn = streamFn,
-                                    forceCurrentPage = pIdx == currentGlobalPageIndex,
-                                )
+                                readFailure?.let {
+                                    val invalidationFailed = it == EnhancementOutcome.CACHE_INTEGRITY &&
+                                        ImageEnhancementCache.fileStamp(file)?.let { current -> current == stamp } == true
+                                    ImageEnhancer.cacheFailure(
+                                        cacheKey, observedGeneration,
+                                        if (invalidationFailed) EnhancementOutcome.UNKNOWN else it,
+                                        when {
+                                            invalidationFailed -> "viewer_cache_read"
+                                            it == EnhancementOutcome.CACHE_INTEGRITY -> "cache_corrupt_invalidated"
+                                            else -> "viewer_cache_read"
+                                        },
+                                    )
+                                    if (it != EnhancementOutcome.CACHE_INTEGRITY || invalidationFailed) {
+                                        shouldCheckCache = true
+                                        continue
+                                    }
+                                }
                             }
                         }
                     }
@@ -1530,6 +1586,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
                             updateStatus(context.stringResource(MR.strings.reader_status_finishing))
                         }
                     } else {
+                        if (configHash != currentEnhancementConfigHash() || !realCuganEnabled) return@launchIO
                         // Completion notifications can be lost at a timeout boundary. Check the
                         // committed result before requeueing work or falling back to a RAW label.
                         if (!checkedCache) {
@@ -1537,14 +1594,27 @@ open class ReaderPageImageView @JvmOverloads constructor(
                             continue
                         }
                         // Not in queue, not cached - might need to re-enqueue
-                        val current = currentGlobalPageIndex
-                        val shouldHeal = pIdx >= current && pIdx <= current + preloadSize
-                        if (shouldHeal && !ImageEnhancementCache.isSkipped(mId, cId, pIdx, configHash, pageVariant)) {
-                            logcat(LogPriority.WARN) {
-                                "ReaderPageImageView: Polling re-enqueue page $pIdx/$pageVariant (cur=$current)"
+                        val recovery = ImageEnhancer.recoveryStatus(cacheKey)
+                        if (recovery != null && !recovery.canRetry) {
+                            offerManualRetry(recovery)
+                            return@launchIO
+                        }
+                        if (!isRelevant() || (recovery == null && initialSubmissionAttempted)) {
+                            recovery?.let {
+                                EnhancementDiagnostics.trace(mId, cId, pIdx, pageVariant)?.configured(configHash)
+                                    ?.record(DiagnosticStage.RETRY, "automatic_rejected;reason=outside_preload_window;retries=${it.retries}")
                             }
+                            updateStatus(context.stringResource(MR.strings.reader_status_raw))
+                            return@launchIO
+                        }
+                        if (recovery != null) {
+                            delay((recovery.readyAt - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                            if (!bindingIsCurrent() || !isRelevant()) return@launchIO
+                        }
+                        if (!ImageEnhancementCache.isSkipped(mId, cId, pIdx, configHash, pageVariant)) {
+                            initialSubmissionAttempted = true
                             val isCurrent = ImageEnhancer.isFocusedTarget(pIdx, pageVariant)
-                            enqueueEnhancement(
+                            if (!enqueueEnhancement(
                                 mId,
                                 cId,
                                 pIdx,
@@ -1552,11 +1622,10 @@ open class ReaderPageImageView @JvmOverloads constructor(
                                 originalData = originalData,
                                 streamFn = streamFn,
                                 viewport = viewport,
-                            )
-                        } else {
-                            updateStatus(context.stringResource(MR.strings.reader_status_raw))
-                            delay(2000)
-                            return@launchIO
+                            )) {
+                                updateStatus(context.stringResource(MR.strings.reader_status_raw))
+                                return@launchIO
+                            }
                         }
                     }
 
@@ -1571,10 +1640,13 @@ open class ReaderPageImageView @JvmOverloads constructor(
                 return@launchIO
             } catch (e: Exception) {
                 android.util.Log.e("ReaderPageImageView", "Error in polling for page $pIdx", e)
+                ImageEnhancer.cacheFailure(cacheKey, observedGeneration, EnhancementOutcome.UNKNOWN, "viewer_cache_read")
+                ImageEnhancer.recoveryStatus(cacheKey)?.let(::offerManualRetry)
             } catch (e: OutOfMemoryError) {
                 // Enhancement is optional; retain the original if a cached replacement is too large.
                 logcat(LogPriority.ERROR, e) { "ReaderPageImageView: Not enough memory for enhanced page $pIdx" }
-                updateStatus(context.stringResource(MR.strings.reader_status_raw))
+                ImageEnhancer.cacheFailure(cacheKey, observedGeneration, EnhancementOutcome.MEMORY_PRESSURE, "viewer_cache_out_of_memory")
+                ImageEnhancer.recoveryStatus(cacheKey)?.let(::offerManualRetry)
             } finally {
                 // SharedFlow never completes. Its producer must not keep a finished observer alive.
                 cacheEvents.cancel()
@@ -1744,6 +1816,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
         super.onDetachedFromWindow()
         imageRevision++
         currentCachedFile = null
+        currentCacheStamp = null
+        currentCacheKey = null
         processingJob?.cancel()
         processingJob = null
 

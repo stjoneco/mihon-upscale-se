@@ -145,8 +145,11 @@ class ReaderProcessedSwapTest {
     private fun withReader(verify: (ActivityScenario<MainActivity>, SwapReader, String) -> Unit) {
         val preferences = Injekt.get<ReaderPreferences>()
         val enhancementEnabled = preferences.realCuganEnabled()
+        val profile = preferences.seProfileMode()
+        val previousProfile = profile.get()
         val previousValue = enhancementEnabled.get()
         enhancementEnabled.set(true)
+        profile.set(0) // This fixture injects a legacy cached image before it has a real page/viewport binding.
         try {
             val hash = ImageEnhancementCache.getConfigHash(preferences)
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -168,6 +171,7 @@ class ReaderProcessedSwapTest {
                 verify(scenario, viewer, hash)
             }
         } finally {
+            profile.set(previousProfile)
             enhancementEnabled.set(previousValue)
         }
     }

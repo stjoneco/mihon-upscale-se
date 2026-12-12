@@ -10,6 +10,7 @@ import coil3.size.Size
 import coil3.size.isOriginal
 import coil3.size.pxOrElse
 import eu.kanade.tachiyomi.util.waifu2x.DiagnosticTrace
+import eu.kanade.tachiyomi.util.waifu2x.EnhancementAttempt
 import eu.kanade.tachiyomi.util.waifu2x.SeViewport
 
 internal inline fun Size.widthPx(scale: Scale, original: () -> Int): Int {
@@ -121,3 +122,11 @@ internal fun ImageRequest.Builder.enhancementResolution(viewport: SeViewport?, c
 
 internal val Options.enhancementViewport get() = getExtra(enhancementViewportKey)
 internal val Options.enhancementConfig get() = getExtra(enhancementConfigKey)
+
+private val enhancementAttemptKey = Extras.Key<EnhancementAttempt?>(default = null)
+
+internal fun ImageRequest.Builder.enhancementAttempt(attempt: EnhancementAttempt) = apply {
+    extras[enhancementAttemptKey] = attempt
+}
+
+internal val Options.enhancementAttempt get() = getExtra(enhancementAttemptKey)

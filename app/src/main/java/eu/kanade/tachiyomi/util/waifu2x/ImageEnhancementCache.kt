@@ -107,14 +107,19 @@ object ImageEnhancementCache {
         val pageVariant: String,
         val generation: Int,
         val diagnostic: DiagnosticTrace?,
+        val attempt: EnhancementAttempt?,
     )
+
+    private data class CacheWrite(val file: File?, val outcome: EnhancementOutcome, val reason: String)
 
     init {
         saveScope.launch {
             for (request in saveQueue) {
                 try {
                     if (isCurrentSave(request)) {
-                        val file = writeToCache(request)
+                        val result = writeToCache(request)
+                        request.attempt?.finish(result.outcome, result.reason)
+                        val file = result.file
                         if (file != null) {
                             request.diagnostic?.record(
                                 DiagnosticStage.SAVED, width = request.bitmap.width, height = request.bitmap.height,
@@ -131,25 +136,21 @@ object ImageEnhancementCache {
                             )
                         }
                     } else {
+                        request.attempt?.finish(EnhancementOutcome.STALE, "cache_generation_changed")
                         request.diagnostic?.record(DiagnosticStage.STALE, "cache_generation_changed")
                     }
                 } catch (e: Exception) {
+                    request.attempt?.finish(EnhancementOutcome.UNKNOWN, "cache_writer_exception")
                     request.diagnostic?.record(DiagnosticStage.FAILED, "cache_writer_exception")
                     android.util.Log.e("ImageEnhancementCache", "Cache writer failed for page ${request.pageIndex}", e)
                 } catch (e: OutOfMemoryError) {
+                    request.attempt?.finish(EnhancementOutcome.MEMORY_PRESSURE, "cache_out_of_memory")
                     request.diagnostic?.record(DiagnosticStage.FAILED, "cache_out_of_memory")
                     // Keep draining the rendezvous channel after a failed optional encode.
                     android.util.Log.e(
                         "ImageEnhancementCache",
                         "Not enough memory to cache page ${request.pageIndex}",
                         e,
-                    )
-                    saveSkippedToCache(
-                        request.mangaId,
-                        request.chapterId,
-                        request.pageIndex,
-                        request.configHash,
-                        request.pageVariant,
                     )
                 } finally {
                     releaseSaveRequest(request)
@@ -210,15 +211,26 @@ object ImageEnhancementCache {
      * Read a stable snapshot before clear()/model changes can delete the backing file.
      * A small decode rejects corrupt old entries without allocating a full enhanced bitmap.
      */
-    fun readCachedImage(file: File): Buffer? {
+    fun readCachedImage(file: File): Buffer? = readCachedImage(file) { }
+
+    internal fun readCachedImage(file: File, onFailure: (EnhancementOutcome) -> Unit): Buffer? {
+        var readFailure: EnhancementOutcome? = null
         val source = cacheLock.read {
             try {
                 if (!file.isFile) return@read null
                 file.inputStream().use { Buffer().readFrom(it) }
-            } catch (_: Exception) {
+            } catch (_: java.io.IOException) {
+                readFailure = EnhancementOutcome.TEMPORARY
+                null
+            } catch (_: SecurityException) {
+                readFailure = EnhancementOutcome.UNKNOWN
                 null
             }
-        } ?: return null
+        }
+        if (source == null) {
+            readFailure?.let(onFailure)
+            return null
+        }
 
         val valid = try {
             val options = BitmapFactory.Options().apply {
@@ -238,11 +250,14 @@ object ImageEnhancementCache {
 
         source.close()
         discardCachedImage(file, source)
+        onFailure(EnhancementOutcome.CACHE_INTEGRITY)
         return null
     }
 
-    fun decodeCachedImage(file: File): Bitmap? {
-        val source = readCachedImage(file) ?: return null
+    fun decodeCachedImage(file: File): Bitmap? = decodeCachedImage(file) { }
+
+    internal fun decodeCachedImage(file: File, onFailure: (EnhancementOutcome) -> Unit): Bitmap? {
+        val source = readCachedImage(file, onFailure) ?: return null
         val snapshot = source.clone()
         val bitmap = try {
             source.use { BitmapFactory.decodeStream(it.inputStream()) }
@@ -252,7 +267,23 @@ object ImageEnhancementCache {
         if (bitmap != null && isDisplayable(bitmap)) return bitmap
         bitmap?.recycle()
         discardCachedImage(file, snapshot)
+        onFailure(EnhancementOutcome.CACHE_INTEGRITY)
         return null
+    }
+
+    data class FileStamp(val device: Long, val inode: Long, val bytes: Long, val modified: Long, val changed: Long)
+    data class DisplayedCache(val file: File, val stamp: FileStamp?, val key: CacheKey)
+
+    internal fun fileStamp(file: File): FileStamp? = try {
+        android.system.Os.stat(file.path).let { FileStamp(it.st_dev, it.st_ino, it.st_size, it.st_mtime, it.st_ctime) }
+    } catch (_: android.system.ErrnoException) {
+        null
+    }
+
+    internal fun discardRenderedImage(file: File, stamp: FileStamp): Boolean {
+        val removed = cacheLock.write { fileStamp(file) == stamp && file.delete() }
+        if (removed) _events.tryEmit(CacheEvent.Cleared)
+        return removed
     }
 
     fun discardCachedImage(file: File, expectedSource: Buffer? = null) {
@@ -321,7 +352,7 @@ object ImageEnhancementCache {
     fun removeSkipMarker(mangaId: Long, chapterId: Long, pageIndex: Int, configHash: String, pageVariant: String = ""): Boolean {
         return try {
             val file =
-                File(getChapterDir(mangaId, chapterId), getFilename(pageIndex, configHash, pageVariant) + ".skip")
+                skipFile(cacheKey(mangaId, chapterId, pageIndex, configHash, pageVariant))
             (!file.exists() || file.delete()).also { removed ->
                 if (removed) {
                     _events.tryEmit(
@@ -346,8 +377,13 @@ object ImageEnhancementCache {
         bitmap: Bitmap,
         pageVariant: String = "",
         diagnostic: DiagnosticTrace? = null,
+        attempt: EnhancementAttempt? = null,
     ): Boolean {
         if (cacheDir == null || !isDisplayable(bitmap)) {
+            attempt?.finish(
+                if (cacheDir == null) EnhancementOutcome.TEMPORARY else EnhancementOutcome.UNKNOWN,
+                "cache_not_ready_or_invalid_bitmap",
+            )
             diagnostic?.record(DiagnosticStage.FAILED, "cache_not_ready_or_invalid_bitmap")
             if (!bitmap.isRecycled) bitmap.recycle()
             return false
@@ -363,13 +399,16 @@ object ImageEnhancementCache {
             pageVariant = pageVariant,
             generation = generation,
             diagnostic = diagnostic,
+            attempt = attempt,
         )
         if (pendingSaveKeys.putIfAbsent(request.cacheKey, request) != null) {
+            attempt?.finish(EnhancementOutcome.STALE, "cache_write_already_pending")
             if (!bitmap.isRecycled) bitmap.recycle()
             return false
         }
         // Channel owns cleanup once send starts. Prompt cancellation can throw
         // even after delivery; recycling in a catch would race the cache writer.
+        attempt?.handoffToCache()
         saveQueue.send(request)
         return true
     }
@@ -386,19 +425,22 @@ object ImageEnhancementCache {
     }
 
     private fun isCurrentSave(request: SaveRequest): Boolean =
-        request.generation == cacheGeneration.get() && pendingSaveKeys[request.cacheKey] === request
+        request.generation == cacheGeneration.get() &&
+            request.attempt?.isCurrent?.invoke() != false &&
+            pendingSaveKeys[request.cacheKey] === request
 
     private fun releaseSaveRequest(request: SaveRequest) {
         pendingSaveKeys.remove(request.cacheKey, request)
         if (!request.bitmap.isRecycled) request.bitmap.recycle()
+        request.attempt?.finish(EnhancementOutcome.CANCELLED, "cache_handoff_cancelled")
     }
 
-    private fun writeToCache(request: SaveRequest): File? {
+    private fun writeToCache(request: SaveRequest): CacheWrite {
         return cacheLock.read {
             // clear() may have run after this request was dequeued.
             if (!isCurrentSave(request) || cacheDir == null) {
                 request.diagnostic?.record(DiagnosticStage.STALE, "cache_generation_changed")
-                return@read null
+                return@read CacheWrite(null, EnhancementOutcome.STALE, "cache_generation_changed")
             }
             val bitmap = request.bitmap
             if (!isDisplayable(bitmap)) {
@@ -407,16 +449,15 @@ object ImageEnhancementCache {
                     "ImageEnhancementCache",
                     "Refusing to cache nearly transparent enhanced image for page ${request.pageIndex}",
                 )
-                return@read null
+                return@read CacheWrite(null, EnhancementOutcome.UNKNOWN, "cache_invalid_output")
             }
 
+            val file = File(
+                getChapterDir(request.mangaId, request.chapterId),
+                getFilename(request.pageIndex, request.configHash, request.pageVariant),
+            )
+            val tempFile = File(file.parent, "${file.name}.tmp")
             try {
-                val file = File(
-                    getChapterDir(request.mangaId, request.chapterId),
-                    getFilename(request.pageIndex, request.configHash, request.pageVariant),
-                )
-                val tempFile = File(file.parent, "${file.name}.tmp")
-
                 request.diagnostic?.record(DiagnosticStage.WRITE_STARTED)
                 val compressed = FileOutputStream(tempFile).use { out ->
                     val success = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -430,30 +471,34 @@ object ImageEnhancementCache {
                 }
 
                 val nonEmpty = compressed && tempFile.length() != 0L
-                if (!nonEmpty || request.generation != cacheGeneration.get()) {
+                if (!nonEmpty || !isCurrentSave(request)) {
                     if (nonEmpty) {
                         request.diagnostic?.record(DiagnosticStage.STALE, "cache_generation_changed")
                     } else {
                         request.diagnostic?.record(DiagnosticStage.FAILED, "cache_encode")
                     }
-                    tempFile.delete()
-                    return@read null
+                    return@read if (nonEmpty) {
+                        CacheWrite(null, EnhancementOutcome.STALE, "cache_generation_changed")
+                    } else {
+                        CacheWrite(null, EnhancementOutcome.UNKNOWN, "cache_encode")
+                    }
                 }
                 request.diagnostic?.record(DiagnosticStage.ENCODED)
 
                 if (tempFile.renameTo(file)) {
-                    file
+                    CacheWrite(file, EnhancementOutcome.SUCCESS, "cache_saved")
                 } else {
                     request.diagnostic?.record(DiagnosticStage.FAILED, "cache_rename")
-                    tempFile.delete()
-                    null
+                    CacheWrite(null, EnhancementOutcome.TEMPORARY, "cache_rename")
                 }
-            } catch (t: Throwable) {
+            } catch (t: Exception) {
                 request.diagnostic?.record(
-                    DiagnosticStage.FAILED, if (t is OutOfMemoryError) "cache_out_of_memory" else "cache_encode_or_write",
+                    DiagnosticStage.FAILED, "cache_encode_or_write",
                 )
                 android.util.Log.e("ImageEnhancementCache", "Failed to save to cache for page ${request.pageIndex}", t)
-                null
+                CacheWrite(null, if (t is java.io.IOException) EnhancementOutcome.TEMPORARY else EnhancementOutcome.UNKNOWN, "cache_encode_or_write")
+            } finally {
+                tempFile.delete()
             }
         }
     }
@@ -485,23 +530,25 @@ object ImageEnhancementCache {
         return visible > total / 20 || alphaSum / total > 32
     }
 
-    /**
-     * Mark a page as skipped (too large to process) in the cache
-     */
-    fun saveSkippedToCache(
-        mangaId: Long,
-        chapterId: Long,
-        pageIndex: Int,
-        configHash: String,
-        pageVariant: String = "",
-    ) {
+    private fun skipFile(key: CacheKey) = File(
+        getChapterDir(key.mangaId, key.chapterId),
+        getFilename(key.pageIndex, key.configHash, key.pageVariant) + ".skip-v2",
+    )
+
+    internal fun saveSkippedToCache(key: CacheKey, failure: EnhancementFailure, current: () -> Boolean) {
+        if (!failure.outcome.persist || !current()) return
         try {
-            val file =
-                File(getChapterDir(mangaId, chapterId), getFilename(pageIndex, configHash, pageVariant) + ".skip")
-            if (!file.exists()) {
-                file.createNewFile()
+            cacheLock.write {
+                val file = skipFile(key)
+                if (file.isFile) return
+                val temp = File(file.parentFile, "${file.name}.tmp")
+                try {
+                    temp.bufferedWriter().use(failure::writeMarker)
+                    if (current() && temp.renameTo(file)) _events.tryEmit(CacheEvent.Skipped(key))
+                } finally {
+                    temp.delete()
+                }
             }
-            _events.tryEmit(CacheEvent.Skipped(cacheKey(mangaId, chapterId, pageIndex, configHash, pageVariant)))
         } catch (e: Exception) {
             android.util.Log.e("ImageEnhancementCache", "Failed to save skip marker", e)
         }
@@ -517,10 +564,15 @@ object ImageEnhancementCache {
         configHash: String,
         pageVariant: String = "",
     ): Boolean {
-        return File(
-            getChapterDir(mangaId, chapterId),
-            getFilename(pageIndex, configHash, pageVariant) + ".skip",
-        ).exists()
+        val marker = skipFile(cacheKey(mangaId, chapterId, pageIndex, configHash, pageVariant))
+        return marker.isFile && marker.length() in 1..128
+    }
+
+    internal fun skipReason(key: CacheKey): EnhancementFailure? = try {
+        val marker = skipFile(key)
+        if (marker.length() in 1..128) marker.bufferedReader().use(EnhancementFailure::readMarker) else null
+    } catch (_: Exception) {
+        null
     }
 
     /**

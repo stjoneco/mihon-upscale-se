@@ -122,10 +122,11 @@ class ImageEnhancerQueueTest {
         await(attempted)
         drain()
         val preferences = Injekt.get<ReaderPreferences>()
-        assertTrue(
-            "A failed optional enhancement must not be re-enqueued by polling",
-            ImageEnhancementCache.isSkipped(mangaId, chapterId, 0, ImageEnhancementCache.getConfigHash(preferences)),
-        )
+        val hash = ImageEnhancementCache.getConfigHash(preferences)
+        val key = ImageEnhancementCache.CacheKey(mangaId, chapterId, 0, hash, "")
+        assertEquals(EnhancementOutcome.MEMORY_PRESSURE, ImageEnhancer.recoveryStatus(key)?.failure?.outcome)
+        assertTrue(!ImageEnhancementCache.isSkipped(mangaId, chapterId, 0, hash))
+        assertTrue(ImageEnhancer.reconsider(key))
     }
 
     private fun gate() = CountDownLatch(1).also { gates += it }

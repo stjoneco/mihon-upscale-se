@@ -69,6 +69,61 @@ class ImageEnhancementCacheTest {
     }
 
     @Test
+    fun legacySkipDoesNotBlockAndTypedSkipIsSpecificToConfigAndVariant() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val manga = 9_000_004L
+        val chapter = System.nanoTime()
+        val key = ImageEnhancementCache.CacheKey(manga, chapter, 0, "automatic", "segment")
+        ImageEnhancementCache.init(context)
+        try {
+            val legacy = File(context.cacheDir, "realcugan_cache/$manga/$chapter/0_automatic_segment.webp.skip")
+            assertTrue(legacy.parentFile!!.mkdirs())
+            assertTrue(legacy.createNewFile())
+            assertFalse(ImageEnhancementCache.isSkipped(manga, chapter, 0, "automatic", "segment"))
+            ImageEnhancementCache.saveSkippedToCache(
+                key, EnhancementFailure(EnhancementOutcome.TEMPORARY, "source_read"),
+            ) { true }
+            assertFalse(ImageEnhancementCache.isSkipped(manga, chapter, 0, "automatic", "segment"))
+            val skip = EnhancementFailure(EnhancementOutcome.DELIBERATE_SKIP, "adequate_resolution")
+            ImageEnhancementCache.saveSkippedToCache(key, skip) { true }
+            assertTrue(ImageEnhancementCache.isSkipped(manga, chapter, 0, "automatic", "segment"))
+            assertTrue(ImageEnhancementCache.skipReason(key) == skip)
+            assertFalse(ImageEnhancementCache.isSkipped(manga, chapter, 0, "restore", "segment"))
+            assertFalse(ImageEnhancementCache.isSkipped(manga, chapter, 0, "automatic", "other_segment"))
+            assertTrue(legacy.isFile)
+        } finally {
+            ImageEnhancementCache.clearChapterCache(manga, chapter)
+        }
+    }
+
+    @Test
+    fun cacheWriteIoErrorDoesNotPublishAFileOrSkipMarker() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val manga = 9_000_005L
+        val chapter = System.nanoTime()
+        ImageEnhancementCache.init(context)
+        try {
+            // Block only this synthetic encoder output; no storage exhaustion or real OOM.
+            val temp = File(context.cacheDir, "realcugan_cache/$manga/$chapter/0_regression.webp.tmp")
+            assertTrue(temp.mkdirs())
+            val results = kotlinx.coroutines.CompletableDeferred<EnhancementFailure>()
+            val bitmap = Bitmap.createBitmap(48, 64, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.RED) }
+            ImageEnhancementCache.enqueueSaveToCache(
+                manga, chapter, 0, "regression", bitmap, attempt = EnhancementAttempt { results.complete(it) },
+            )
+            val failure = withTimeout(5_000) { results.await() }
+            assertTrue(failure == EnhancementFailure(EnhancementOutcome.TEMPORARY, "cache_encode_or_write"))
+            assertNull(ImageEnhancementCache.getCachedImage(manga, chapter, 0, "regression"))
+            assertFalse(ImageEnhancementCache.isSkipped(manga, chapter, 0, "regression"))
+            withTimeout(5_000) {
+                while (!bitmap.isRecycled) delay(10)
+            }
+        } finally {
+            ImageEnhancementCache.clearChapterCache(manga, chapter)
+        }
+    }
+
+    @Test
     fun truncatedCachedImageIsDiscarded() {
         val file = writeImage("truncated.webp")
         file.writeBytes(file.readBytes().copyOf(16))

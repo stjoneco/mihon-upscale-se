@@ -56,6 +56,58 @@ class ReaderEnhancementCompletionTest {
     }
 
     @Test
+    fun sourceUnavailableRetriesOnceAndExportsTheSuccessfulRecovery() {
+        val prefs = Injekt.get<ReaderPreferences>()
+        try {
+            withReader(beforeDisplay = { mangaId, chapterId ->
+                EnhancementDiagnostics.start(context, prefs, null, null)
+                ImageEnhancer.enhanceLazy(context, mangaId, chapterId, 0, highPriority = true) { null }
+            }) { scenario, _, mangaId, chapterId, hash ->
+                awaitReader(scenario) {
+                    EnhancementDiagnostics.snapshot()?.events.orEmpty().any { it.stage == DiagnosticStage.ENHANCED_DRAWN }
+                }
+                assertEnhancedCache(mangaId, chapterId, hash)
+                assertTrue(!ImageEnhancementCache.isSkipped(mangaId, chapterId, 0, hash))
+                EnhancementDiagnostics.stop()
+                val snapshot = requireNotNull(EnhancementDiagnostics.snapshot())
+                assertEquals(1, snapshot.events.count { it.stage == DiagnosticStage.RETRY && it.detail.startsWith("scheduled") })
+                assertTrue(snapshot.events.any { it.stage == DiagnosticStage.ORIGINAL_DRAWN })
+                val csv = EnhancementDiagnostics.export(context, snapshot).readText()
+                assertTrue(csv.contains("temporary;reason=source_unavailable"))
+                assertTrue(csv.contains("recovered;retries=1"))
+            }
+        } finally {
+            EnhancementDiagnostics.clear()
+            EnhancementDiagnostics.exportFile(context).delete()
+        }
+    }
+
+    @Test
+    fun corruptProcessedFileRegeneratesWithoutReplacingTheOriginalSource() {
+        val prefs = Injekt.get<ReaderPreferences>()
+        try {
+            withReader(beforeDisplay = { mangaId, chapterId ->
+                EnhancementDiagnostics.start(context, prefs, null, null)
+                val hash = ImageEnhancementCache.getConfigHash(prefs)
+                File(context.cacheDir, "realcugan_cache/$mangaId/$chapterId/0_$hash.webp").apply {
+                    parentFile!!.mkdirs()
+                    writeText("invalid processed image for test")
+                }
+            }) { scenario, _, mangaId, chapterId, hash ->
+                awaitReader(scenario) {
+                    EnhancementDiagnostics.snapshot()?.events.orEmpty().any { it.stage == DiagnosticStage.ENHANCED_DRAWN }
+                }
+                val events = requireNotNull(EnhancementDiagnostics.snapshot()).events
+                assertTrue(events.any { it.stage == DiagnosticStage.OUTCOME && "cache_corrupt_invalidated" in it.detail })
+                assertTrue(events.any { it.stage == DiagnosticStage.ORIGINAL_DRAWN })
+                assertEnhancedCache(mangaId, chapterId, hash)
+            }
+        } finally {
+            EnhancementDiagnostics.clear()
+        }
+    }
+
+    @Test
     fun diagnosticsSeparatesOriginalDrawInferenceSaveAndEnhancedDraw() {
         val preferences = Injekt.get<ReaderPreferences>()
         try {

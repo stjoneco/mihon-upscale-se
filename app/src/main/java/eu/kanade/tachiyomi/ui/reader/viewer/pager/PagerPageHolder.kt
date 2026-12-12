@@ -90,6 +90,7 @@ class PagerPageHolder(
         val splitPages: Set<ReaderPage>,
         val enhanced: Boolean,
         val diagnosticConfig: String?,
+        val initialCache: ImageEnhancementCache.DisplayedCache?,
     )
 
     override val diagnosticCanAttributePage get() = extraPage == null
@@ -319,9 +320,18 @@ class PagerPageHolder(
                 rendered
             }
             withContext(Dispatchers.Main) {
+                val display = if (renderedPage.initialCache?.key?.let {
+                        !readerPreferences.realCuganEnabled().get() || it != enhancementCacheKey(page)
+                    } == true
+                ) {
+                    renderedPage.source.close()
+                    withIOContext { renderPage(useCachedImage = false) }
+                } else {
+                    renderedPage
+                }
                 setImage(
-                    renderedPage.source,
-                    renderedPage.isAnimated,
+                    display.source,
+                    display.isAnimated,
                     Config(
                         zoomDuration = viewer.config.doubleTapAnimDuration,
                         minimumScaleType = viewer.config.imageScaleType,
@@ -330,19 +340,20 @@ class PagerPageHolder(
                         landscapeZoom = viewer.config.landscapeZoom,
                     ),
                     streamFn.takeUnless { usesTransformedEnhancedDisplay() },
-                    diagnosticInitialEnhanced = renderedPage.enhanced,
-                    diagnosticInitialConfig = renderedPage.diagnosticConfig,
+                    diagnosticInitialEnhanced = display.enhanced,
+                    diagnosticInitialConfig = display.diagnosticConfig,
+                    initialCache = display.initialCache,
                 )
                 revisitImage?.bringToFront()
-                if (!renderedPage.isAnimated) {
-                    pageBackground = renderedPage.background
+                if (!display.isAnimated) {
+                    pageBackground = display.background
                 }
                 removeErrorLayout()
                 startExtraEnhancementWatcherIfNeeded()
                 startHalfStatusWatcherIfNeeded()
                 // The current half is now visible. Inserting its sibling before this point can
                 // detach this holder and cancel its image load, which briefly shows a black page.
-                insertSplitPagesAfterDisplay(renderedPage.splitPages)
+                insertSplitPagesAfterDisplay(display.splitPages)
             }
         } catch (_: CancellationException) {
             if (showReadProgress) progressIndicator?.hide()
@@ -384,23 +395,26 @@ class PagerPageHolder(
         revisitImage = null
     }
 
-    private fun renderPage(): RenderedPage {
+    private fun renderPage(useCachedImage: Boolean = true): RenderedPage {
         val splitPages = mutableSetOf<ReaderPage>()
         var enhanced = false
         var cacheConfiguration: String? = null
-        val observedKey = if (EnhancementDiagnostics.isRunning && extraPage == null) enhancementCacheKey(page) else null
-        val trace = observedKey?.let {
+        var initialCache: ImageEnhancementCache.DisplayedCache? = null
+        val observedKey = if (extraPage == null && readerPreferences.realCuganEnabled().get()) enhancementCacheKey(page) else null
+        val trace = observedKey?.takeIf { EnhancementDiagnostics.isRunning }?.let {
             EnhancementDiagnostics.trace(it.mangaId, it.chapterId, it.pageIndex, it.pageVariant)?.configured(it.configHash)
         }
         val source = currentDisplayStream(
             page,
+            useCachedImage = useCachedImage,
             onCacheReadStarted = trace?.let { { it.record(DiagnosticStage.READ_STARTED, "pager_initial_cache") } },
-            onCacheRead = { file, found ->
+            onCacheRead = { file, found, stamp ->
                 enhanced = found
                 if (found && observedKey != null) {
                     val suffix = file.name.substringAfter('_').removeSuffix(".webp")
                     if (suffix == observedKey.configHash || suffix.startsWith("${observedKey.configHash}_")) {
                         cacheConfiguration = observedKey.configHash
+                        initialCache = ImageEnhancementCache.DisplayedCache(file, stamp, observedKey)
                         trace?.record(DiagnosticStage.RECOVERED, "pager_initial_cache")
                     } else {
                         trace?.record(DiagnosticStage.STALE, "pager_initial_configuration_changed")
@@ -410,7 +424,7 @@ class PagerPageHolder(
         )?.use { s1 ->
             val primarySource = Buffer().readFrom(s1)
             if (extraPage != null) {
-                currentDisplayStream(extraPage!!)?.use { s2 ->
+                currentDisplayStream(extraPage!!, useCachedImage = useCachedImage)?.use { s2 ->
                     mergeOrSplitPages(
                         pageSourceForCombinedDisplay(page, primarySource),
                         pageSourceForCombinedDisplay(extraPage!!, Buffer().readFrom(s2)),
@@ -430,7 +444,7 @@ class PagerPageHolder(
         } else {
             null
         }
-        return RenderedPage(source, isAnimated, background, splitPages, enhanced, cacheConfiguration)
+        return RenderedPage(source, isAnimated, background, splitPages, enhanced, cacheConfiguration, initialCache)
     }
 
     private suspend fun awaitCombinedPageLayoutIfNeeded() {
@@ -612,15 +626,17 @@ class PagerPageHolder(
         targetPage: ReaderPage,
         preferredEnhancedFile: java.io.File? = null,
         onCacheReadStarted: (() -> Unit)? = null,
-        onCacheRead: ((java.io.File, Boolean) -> Unit)? = null,
+        onCacheRead: ((java.io.File, Boolean, ImageEnhancementCache.FileStamp?) -> Unit)? = null,
+        useCachedImage: Boolean = true,
     ): java.io.InputStream? {
-        val enhancedFile = preferredEnhancedFile ?: currentEnhancedFile(targetPage)
+        val enhancedFile = if (useCachedImage) preferredEnhancedFile ?: currentEnhancedFile(targetPage) else null
         return try {
             when {
                 enhancedFile != null -> {
                     onCacheReadStarted?.invoke()
+                    val stamp = if (onCacheRead != null) ImageEnhancementCache.fileStamp(enhancedFile) else null
                     val cached = ImageEnhancementCache.readCachedImage(enhancedFile)
-                    onCacheRead?.invoke(enhancedFile, cached != null)
+                    onCacheRead?.invoke(enhancedFile, cached != null, stamp)
                     cached?.inputStream() ?: originalDisplayStream(targetPage)
                 }
                 shouldUseSplitDisplaySource(targetPage) && enhancementStreamFor(targetPage) != null ->
@@ -1325,8 +1341,7 @@ class PagerPageHolder(
         }
 
         if (ImageEnhancementCache.isSkipped(mangaId, chapterId, targetPage.index, configHash, pageVariant)) {
-            if (readerPreferences.seProfile() != null) return
-            ImageEnhancementCache.removeSkipMarker(mangaId, chapterId, targetPage.index, configHash, pageVariant)
+            return
         }
 
         logcat(LogPriority.DEBUG) {
