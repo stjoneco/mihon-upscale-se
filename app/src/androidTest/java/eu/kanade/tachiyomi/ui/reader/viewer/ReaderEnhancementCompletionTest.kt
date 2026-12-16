@@ -70,7 +70,7 @@ class ReaderEnhancementCompletionTest {
         val modes = listOf("original", "baseline", "edge", "balanced") +
             if (width > 0) listOf("scale_edge", "baseline_scale_edge") else emptyList()
         File(dir, "kernels.csv").bufferedWriter().use { csv ->
-            csv.appendLine("kind,variant,trial,width,height,decode_us,interp_us,copy_us,deblock_us,sharpen_us,elapsed_us,codec,bytes")
+            csv.appendLine("kind,variant,trial,width,height,decode_us,interp_us,copy_us,deblock_us,sharpen_us,elapsed_us,codec,bytes,decoded_us")
             for (trial in 0..4) for (mode in modes) {
                 val start = System.nanoTime()
                 val decoded = requireNotNull(BitmapFactory.decodeByteArray(source, 0, source.size))
@@ -117,7 +117,21 @@ class ReaderEnhancementCompletionTest {
                         val encodedAt = System.nanoTime()
                         temp.outputStream().use { check(restored.compress(format, quality, it)) }
                         val elapsed = (System.nanoTime() - encodedAt) / 1000
-                        csv.appendLine("codec,$prefix,$elapsed,$codec,${temp.length()}")
+                        val decodeAt = System.nanoTime()
+                        val back = requireNotNull(BitmapFactory.decodeFile(temp.path))
+                        val decodedUs = (System.nanoTime() - decodeAt) / 1000
+                        try {
+                            if (codec == "lossless" || codec == "png") {
+                                val expected = IntArray(restored.width * restored.height)
+                                val actual = IntArray(expected.size)
+                                restored.getPixels(expected, 0, restored.width, 0, 0, restored.width, restored.height)
+                                back.getPixels(actual, 0, back.width, 0, 0, back.width, back.height)
+                                check(expected.contentEquals(actual)) { "$codec changed pixels" }
+                            }
+                        } finally {
+                            back.recycle()
+                        }
+                        csv.appendLine("codec,$prefix,$elapsed,$codec,${temp.length()},$decodedUs")
                         if (trial == 0) temp.copyTo(file, overwrite = true)
                         temp.delete()
                     }
@@ -228,7 +242,11 @@ class ReaderEnhancementCompletionTest {
     fun benchmarkFastReader() {
         val args = InstrumentationRegistry.getArguments()
         val mode = args.getString("fastReader")
-        assumeTrue(mode in setOf("original", "fast", "sustained"))
+        assumeTrue(mode in setOf("original", "fast", "sustained", "cached"))
+        val previousCodec = FastRestoration.codec
+        val previousSwap = FastRestoration.swapDurationMs
+        args.getString("fastCodec")?.let { key -> FastRestoration.codec = FastRestoration.Codec.entries.single { it.key == key } }
+        args.getString("swapMs")?.let { FastRestoration.swapDurationMs = it.toLong() }
         val perceptual = args.getString("perceptual") == "true"
         val localSource = if (perceptual) perceptualInput.readBytes() else null
         val (width, height) = if (localSource != null) {
@@ -242,11 +260,14 @@ class ReaderEnhancementCompletionTest {
         val enabled = mode != "original"
         val source = localSource ?: benchmarkSource(width, height, if (webtoon) "blur" else "jpeg")
         val suite = if (perceptual) "se-perceptual-reader" else "se-fast-reader"
-        val output = File(context.cacheDir, "$suite/$mode-${width}x$height-$webtoon").apply { mkdirs() }
+        val output = File(
+            context.cacheDir,
+            "$suite/$mode-${width}x$height-$webtoon-${FastRestoration.codec.key}-${FastRestoration.swapDurationMs}",
+        ).apply { mkdirs() }
         val thermal = context.getSystemService(PowerManager::class.java)
         val preferences = Injekt.get<ReaderPreferences>()
         val trials = if (mode == "sustained") 1 else 5
-        repeat(trials) { run ->
+        try { repeat(trials) { run ->
             try {
                 withReader(
                     beforeDisplay = { _, _ -> EnhancementDiagnostics.start(context, preferences, null, null) },
@@ -303,9 +324,21 @@ class ReaderEnhancementCompletionTest {
                             assertNotNull(ImageEnhancementCache.readCachedImage(cache))
                         }
                         if (!enabled) assertTrue(!ImageEnhancer.hasRequest(mangaId, chapterId, 0))
-                        if (mode != "sustained" || SystemClock.elapsedRealtime() - start >= 300_000) break
-                        SystemClock.sleep((1500 - (SystemClock.elapsedRealtime() - start) % 1500).coerceAtLeast(0))
+                        if (mode == "cached") {
+                            if (page >= 4) break
+                        } else if (mode != "sustained" || SystemClock.elapsedRealtime() - start >= 300_000) {
+                            break
+                        } else {
+                            SystemClock.sleep((1500 - (SystemClock.elapsedRealtime() - start) % 1500).coerceAtLeast(0))
+                        }
                         val index = page++
+                        if (mode == "cached") {
+                            // A stored result for the next page: the viewer reads it instead of filtering.
+                            val stored = requireNotNull(ImageEnhancementCache.getCachedImage(mangaId, chapterId, 0, hash))
+                            val temp = File(stored.parentFile, "copy.tmp")
+                            stored.copyTo(temp, overwrite = true)
+                            check(temp.renameTo(File(stored.parentFile, "${index}_$hash.webp")))
+                        }
                         val next = ReaderPage(index, stream = { source.inputStream() }).apply {
                             chapter = ReaderChapter(Chapter.create().copy(id = chapterId, mangaId = mangaId))
                             status = Page.State.Ready
@@ -337,6 +370,9 @@ class ReaderEnhancementCompletionTest {
                 }
                 EnhancementDiagnostics.clear()
             }
+        } } finally {
+            FastRestoration.codec = previousCodec
+            FastRestoration.swapDurationMs = previousSwap
         }
     }
 

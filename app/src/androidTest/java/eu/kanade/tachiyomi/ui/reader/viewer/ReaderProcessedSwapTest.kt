@@ -14,6 +14,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
+import eu.kanade.tachiyomi.util.image.FastRestoration
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -38,6 +39,44 @@ class ReaderProcessedSwapTest {
 
     @Test
     fun seProfileZoomDuringDrawingOnlyRemovesOutgoingImageAfterTheDrawReturns() = verifyZoomDuringSwap(profileMode = 1)
+
+    @Test
+    fun fastRestorationSwapsImmediatelyAndKeepsTheZoom() = withReader(FastRestoration.PROFILE_MODE) { scenario, viewer, hash ->
+        assertTrue(FastRestoration.isKey(hash))
+        val previous = FastRestoration.swapDurationMs
+        FastRestoration.swapDurationMs = 0
+        try {
+            lateinit var original: SubsamplingScaleImageView
+            scenario.onActivity {
+                original = viewer.images.single()
+                checkNotNull(original.animateScaleAndCenter(original.minScale * 2, original.center)).withDuration(5).start()
+                SystemClock.sleep(16)
+                val frame = Bitmap.createBitmap(original.width, original.height, Bitmap.Config.ARGB_8888)
+                try {
+                    original.draw(Canvas(frame))
+                } finally {
+                    frame.recycle()
+                }
+                assertEquals(2f, original.scale / original.minScale, 0.05f)
+                viewer.setEnhanced(1, hash, 96, 128)
+            }
+            awaitReader(scenario) { viewer.deferredPosts.isNotEmpty() }
+            scenario.onActivity {
+                val enhanced = viewer.images.first()
+                viewer.runDeferredPost()
+                // The outgoing image goes in the same posted step; no frame without a ready image.
+                assertNull(original.parent)
+                assertSame(enhanced, viewer.images.single())
+                assertTrue(enhanced.isReady)
+                assertEquals(1f, enhanced.alpha)
+                assertNull(enhanced.clipBounds)
+                assertEquals(2, viewer.loadCount)
+                assertEquals(2f, enhanced.scale / enhanced.minScale, 0.05f)
+            }
+        } finally {
+            FastRestoration.swapDurationMs = previous
+        }
+    }
 
     private fun verifyZoomDuringSwap(profileMode: Int) = withReader(profileMode) { scenario, viewer, hash ->
         lateinit var original: SubsamplingScaleImageView

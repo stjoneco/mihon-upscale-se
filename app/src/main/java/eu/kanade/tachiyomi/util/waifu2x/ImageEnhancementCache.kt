@@ -459,8 +459,11 @@ object ImageEnhancementCache {
             val tempFile = File(file.parent, "${file.name}.tmp")
             try {
                 request.diagnostic?.record(DiagnosticStage.WRITE_STARTED)
+                val fastCodec = eu.kanade.tachiyomi.util.image.FastRestoration.codecFor(request.configHash)
                 val compressed = FileOutputStream(tempFile).use { out ->
-                    val success = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val success = if (fastCodec != null) {
+                        bitmap.compress(fastCodec.format, fastCodec.quality, out)
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, 90, out)
                     } else {
                         @Suppress("DEPRECATION")

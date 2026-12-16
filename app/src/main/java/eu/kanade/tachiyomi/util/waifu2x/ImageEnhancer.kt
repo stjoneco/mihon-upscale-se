@@ -636,7 +636,7 @@ object ImageEnhancer {
             }
             req.diagnostic?.record(DiagnosticStage.INPUT)
             if (req.generation != generation.get() || req.cancelled.get()) return
-            if (req.configHash != FastRestoration.CACHE_KEY) Waifu2x.prepareProcessing()
+            if (!FastRestoration.isKey(req.configHash)) Waifu2x.prepareProcessing()
             if (req.cancelled.get()) return
             val request = ImageRequest.Builder(req.context)
                 .data(data)
@@ -663,7 +663,7 @@ object ImageEnhancer {
             synchronized(this) {
                 if (activeRequest === req) activeJob = job
                 if (req.generation != generation.get() || req.cancelled.get()) {
-                    if (req.configHash != FastRestoration.CACHE_KEY) Waifu2x.abortProcessing()
+                    if (!FastRestoration.isKey(req.configHash)) Waifu2x.abortProcessing()
                     job.cancel(CancellationException("Image enhancement request became obsolete"))
                 }
             }
@@ -808,7 +808,7 @@ object ImageEnhancer {
         logcat(LogPriority.DEBUG) {
             "ImageEnhancer: Preempting active page $activePageIndex/$activePageVariant ($reason)"
         }
-        if (request.configHash != FastRestoration.CACHE_KEY) Waifu2x.abortProcessing()
+        if (!FastRestoration.isKey(request.configHash)) Waifu2x.abortProcessing()
         activeJob?.cancel(CancellationException("Image enhancement preempted: $reason"))
     }
 }

@@ -10,7 +10,26 @@ import kotlin.math.abs
 /** One worker; bitmap rows are read before writing, including when filtering in place. */
 internal object FastRestoration {
     const val PROFILE_MODE = 3
-    const val CACHE_KEY = "fast2-edge-native"
+    /** Encoding of the cached Edge result. Lossy WebP 90 removed more than the filter added (2B). */
+    enum class Codec(val key: String, val format: Bitmap.CompressFormat, val quality: Int) {
+        WEBP90("w90", Bitmap.CompressFormat.WEBP_LOSSY, 90),
+        WEBP95("w95", Bitmap.CompressFormat.WEBP_LOSSY, 95),
+        LOSSLESS("wll", Bitmap.CompressFormat.WEBP_LOSSLESS, 100),
+    }
+
+    private const val KEY_PREFIX = "fast3-edge-native-"
+
+    // Mutable only for the .dev benchmark; production uses the defaults.
+    @Volatile internal var codec = Codec.WEBP95
+    @Volatile internal var swapDurationMs = 0L
+
+    /** Encoding is part of the identity: older fast1/fast2 WebP90 entries never match. */
+    val CACHE_KEY: String get() = KEY_PREFIX + codec.key
+
+    fun isKey(configHash: String) = configHash.startsWith(KEY_PREFIX)
+
+    fun codecFor(configHash: String): Codec? =
+        if (isKey(configHash)) Codec.entries.firstOrNull { configHash == KEY_PREFIX + it.key } else null
     val available: Boolean get() = BuildConfig.DEBUG
     enum class Recipe { BASELINE, EDGE, BALANCED }
 

@@ -21,6 +21,48 @@ import uy.kohesive.injekt.api.get
 @RunWith(AndroidJUnit4::class)
 class FastRestorationTest {
     @Test
+    fun codecIsPartOfTheKeyAndTheLosslessWriterKeepsPixels() = runBlocking {
+        val previous = FastRestoration.codec
+        val keys = try {
+            FastRestoration.Codec.entries.associateWith { FastRestoration.codec = it; FastRestoration.CACHE_KEY }
+        } finally {
+            FastRestoration.codec = previous
+        }
+        assertEquals(3, keys.values.toSet().size)
+        keys.forEach { (codec, key) -> assertEquals(codec, FastRestoration.codecFor(key)) }
+        assertNull(FastRestoration.codecFor("fast2-edge-native"))
+        assertNull(FastRestoration.codecFor("fast1-light-native"))
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        ImageEnhancementCache.init(context)
+        val chapter = System.nanoTime()
+        val key = keys.getValue(FastRestoration.Codec.LOSSLESS)
+        val source = opaque(33, 21)
+        val pixels = IntArray(33 * 21) { Color.rgb(it * 7 % 256, it * 13 % 256, it * 29 % 256) }
+        source.setPixels(pixels, 0, 33, 0, 0, 33, 21)
+        val done = kotlinx.coroutines.CompletableDeferred<eu.kanade.tachiyomi.util.waifu2x.EnhancementOutcome>()
+        try {
+            assertTrue(ImageEnhancementCache.enqueueSaveToCache(
+                9_000_042L, chapter, 0, key, requireNotNull(source.copy(Bitmap.Config.ARGB_8888, false)),
+                attempt = eu.kanade.tachiyomi.util.waifu2x.EnhancementAttempt { done.complete(it.outcome) },
+            ))
+            assertEquals(eu.kanade.tachiyomi.util.waifu2x.EnhancementOutcome.SUCCESS, kotlinx.coroutines.withTimeout(10_000) { done.await() })
+            val file = requireNotNull(ImageEnhancementCache.getCachedImage(9_000_042L, chapter, 0, key))
+            assertNull(ImageEnhancementCache.getCachedImage(9_000_042L, chapter, 0, keys.getValue(FastRestoration.Codec.WEBP95)))
+            val decoded = requireNotNull(android.graphics.BitmapFactory.decodeFile(file.path))
+            try {
+                val actual = IntArray(pixels.size)
+                decoded.getPixels(actual, 0, 33, 0, 0, 33, 21)
+                assertTrue(pixels.contentEquals(actual))
+            } finally {
+                decoded.recycle()
+            }
+        } finally {
+            source.recycle()
+            ImageEnhancementCache.clearChapterCache(9_000_042L, chapter)
+        }
+    }
+
+    @Test
     fun edgeRecipeKeepsExtremaAndChromaWhileSharpeningASlope() = runBlocking {
         val columns = intArrayOf(42, 42, 61, 130, 145, 145, 145)
         val source = opaque(columns.size, 5)

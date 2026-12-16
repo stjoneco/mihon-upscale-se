@@ -57,7 +57,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
         val profile = settings?.seProfile()
         val viewport = options.enhancementViewport
         val requestConfig = settings?.let { ImageEnhancementCache.getConfigHash(it, viewport, profile) }
-        val fast = requestConfig == FastRestoration.CACHE_KEY
+        val fast = requestConfig != null && FastRestoration.isKey(requestConfig)
         val staleConfig = options.enhancementConfig?.let { it != requestConfig } ?: false
         if (staleConfig) {
             diagnostic?.record(DiagnosticStage.STALE, "configuration_changed")
@@ -231,7 +231,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                             !settings.realCuganEnabled().get() ->
                                 attempt?.finish(EnhancementOutcome.CANCELLED, "enhancement_disabled")
                             options.mangaId != -1L && options.chapterId != -1L && options.pageIndex >= 0 ->
-                                restoreFast(bitmap, fastLimit)
+                                restoreFast(bitmap, fastLimit, requestConfig)
                         }
                     }
                 } else if (settings != null && requestConfig != null && !staleConfig && !cacheReadFailed) {
@@ -743,11 +743,11 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
         }
     }
 
-    private suspend fun restoreFast(source: Bitmap, limit: String?) {
-        val diagnostic = options.diagnosticTrace?.configured(FastRestoration.CACHE_KEY)
+    private suspend fun restoreFast(source: Bitmap, limit: String?, key: String) {
+        val diagnostic = options.diagnosticTrace?.configured(key)
         val attempt = options.enhancementAttempt
         currentCoroutineContext().ensureActive()
-        diagnostic?.record(DiagnosticStage.CONFIGURATION, "model=Fast Restoration (SE);recipe=edge;strength=light;scale=1")
+        diagnostic?.record(DiagnosticStage.CONFIGURATION, "model=Fast Restoration (SE);recipe=edge;strength=light;scale=1;codec=${FastRestoration.codecFor(key)?.key}")
         val context = Injekt.get<android.app.Application>()
         val hot = Build.VERSION.SDK_INT >= 29 &&
             context.getSystemService(PowerManager::class.java).currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
@@ -791,7 +791,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
             // The writer owns result from this call, even if the handoff is cancelled.
             owned = false
             ImageEnhancementCache.enqueueSaveToCache(
-                options.mangaId, options.chapterId, options.pageIndex, FastRestoration.CACHE_KEY,
+                options.mangaId, options.chapterId, options.pageIndex, key,
                 result, options.pageVariant, diagnostic, attempt,
             )
         } finally {

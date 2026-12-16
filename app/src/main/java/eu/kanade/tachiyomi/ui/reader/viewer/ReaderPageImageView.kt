@@ -65,6 +65,7 @@ import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancementCache
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
 import eu.kanade.tachiyomi.util.waifu2x.DiagnosticStage
 import eu.kanade.tachiyomi.util.waifu2x.DiagnosticTrace
+import eu.kanade.tachiyomi.util.image.FastRestoration
 import eu.kanade.tachiyomi.util.waifu2x.EnhancementDiagnostics
 import eu.kanade.tachiyomi.util.waifu2x.EnhancementOutcome
 import eu.kanade.tachiyomi.util.waifu2x.EnhancementRecovery
@@ -372,6 +373,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
     private var processedSwapView: SubsamplingScaleImageView? = null
     private var outgoingProcessedView: SubsamplingScaleImageView? = null
     private var processedSwapAnimator: ValueAnimator? = null
+    private var processedSwapDurationMs = PROCESSED_SWAP_DURATION_MS
 
     private data class EnhancementPollKey(
         val revision: Int,
@@ -829,8 +831,15 @@ open class ReaderPageImageView @JvmOverloads constructor(
             .coerceIn(clipLeft + 1, viewWidth)
         swapView.clipBounds = Rect(clipLeft, 0, clipRight, swapView.height)
 
+        if (processedSwapDurationMs <= 0L) {
+            // Edge differs subtly from its original and is already decoded and laid
+            // out under it. Called from a post, never from onDraw.
+            diagnosticPendingSwapConfig?.let { diagnosticTrace()?.configured(it)?.record(DiagnosticStage.SWAP_FINISHED) }
+            completeProcessedSwapTransition(notifyLoaded = true)
+            return
+        }
         val animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = PROCESSED_SWAP_DURATION_MS
+            duration = processedSwapDurationMs
             interpolator = FastOutSlowInInterpolator()
             addUpdateListener { swapView.alpha = it.animatedValue as Float }
             doOnEnd {
@@ -892,6 +901,11 @@ open class ReaderPageImageView @JvmOverloads constructor(
             diagnosticTrace()?.configured(currentConfig)?.record(DiagnosticStage.ASSIGNED, "webtoon_strips_requested")
         } else if (activeView != null) {
             diagnosticPendingSwapConfig = currentConfig
+            processedSwapDurationMs = if (FastRestoration.isKey(currentConfig)) {
+                FastRestoration.swapDurationMs
+            } else {
+                PROCESSED_SWAP_DURATION_MS
+            }
             diagnosticTrace()?.configured(currentConfig)?.record(DiagnosticStage.ASSIGNED, "pager_swap_requested")
             animateProcessedSwap(activeView, config) {
                 setImageWithCurrentCrop(
