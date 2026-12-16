@@ -81,9 +81,11 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
         diagnostic?.record(DiagnosticStage.DECODE_STARTED)
         return resources.source().use { source ->
             // The enhancement bridge normalizes native decodes to RGBA with alpha.
-            // Use the platform JPEG decoder for this SDR-only restoration path.
-            val fastJpeg = fast && source.rangeEquals(0, JPEG_HEADER)
-            val fastFormatLimit = if (fast && !fastJpeg) "fast_unsupported_format" else null
+            // Use the platform decoder for JPEG and simple static WebP. Exclude
+            // the extended WebP container, which can carry animation or a profile.
+            val fastPlatform = fast && (source.rangeEquals(0, JPEG_HEADER) ||
+                source.rangeEquals(0, RIFF_HEADER) && source.rangeEquals(8, SIMPLE_WEBP_HEADER))
+            val fastFormatLimit = if (fast && !fastPlatform) "fast_unsupported_format" else null
             var bitmap: Bitmap? = null
             var profileDecision: SeResolutionPolicy.Decision? = null
             var fastLimit: String? = fastFormatLimit
@@ -130,7 +132,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                         .getOrDefault(false)
 
                 // 1. Attempt decoding with native ImageDecoder (for AVIF/JXL/HEIF)
-                bitmap = if (fastJpeg) null else decodeSemaphore.withPermit {
+                bitmap = if (fastPlatform) null else decodeSemaphore.withPermit {
                     val nativeDecoder = try {
                         // Keep the original unread so a failed native decode can use BitmapFactory.
                         ImageDecoder.open(source.peek().inputStream())
@@ -198,7 +200,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
 
                             val decodeOps = BitmapFactory.Options().apply {
                                 inSampleSize = sampleSize
-                                inPreferredConfig = if (fastJpeg || options.bitmapConfig == Bitmap.Config.HARDWARE) {
+                                inPreferredConfig = if (fastPlatform || options.bitmapConfig == Bitmap.Config.HARDWARE) {
                                     Bitmap.Config.ARGB_8888 // Decode to software first
                                 } else {
                                     options.bitmapConfig
@@ -745,7 +747,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
         val diagnostic = options.diagnosticTrace?.configured(FastRestoration.CACHE_KEY)
         val attempt = options.enhancementAttempt
         currentCoroutineContext().ensureActive()
-        diagnostic?.record(DiagnosticStage.CONFIGURATION, "model=Fast Restoration (SE);strength=light;scale=1")
+        diagnostic?.record(DiagnosticStage.CONFIGURATION, "model=Fast Restoration (SE);recipe=edge;strength=light;scale=1")
         val context = Injekt.get<android.app.Application>()
         val hot = Build.VERSION.SDK_INT >= 29 &&
             context.getSystemService(PowerManager::class.java).currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
@@ -771,7 +773,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
             { pass: String, nanos: Long -> trace.record(DiagnosticStage.FAST_PASS, "$pass;us=${nanos / 1_000}") }
         }
         diagnostic?.record(DiagnosticStage.PREPARE_STARTED, "fast_native_size")
-        val result = FastRestoration.apply(source, timing = timing)
+        val result = FastRestoration.apply(source, recipe = FastRestoration.Recipe.EDGE, timing = timing)
         if (result == null) {
             diagnostic?.record(DiagnosticStage.SKIPPED, "fast_no_change")
             attempt?.finish(EnhancementOutcome.DELIBERATE_SKIP, "fast_no_change")
@@ -859,6 +861,8 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
 
     companion object {
         private val JPEG_HEADER = "ffd8ff".decodeHex()
+        private val RIFF_HEADER = "52494646".decodeHex()
+        private val SIMPLE_WEBP_HEADER = "5745425056503820".decodeHex()
         private val decodeSemaphore = Semaphore(1)
     }
 }

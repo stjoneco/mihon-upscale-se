@@ -813,6 +813,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     private fun startProcessedSwapTransition(swapView: SubsamplingScaleImageView, revealStart: Float, revealEnd: Float) {
+        diagnosticPendingSwapConfig?.let { diagnosticTrace()?.configured(it)?.record(DiagnosticStage.SWAP_STARTED) }
         swapView.bringToFront()
         bringEnhancementStatusToFront()
         pageView = swapView
@@ -835,6 +836,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
             doOnEnd {
                 if (processedSwapAnimator === this) {
                     processedSwapAnimator = null
+                    diagnosticPendingSwapConfig?.let { diagnosticTrace()?.configured(it)?.record(DiagnosticStage.SWAP_FINISHED) }
                     completeProcessedSwapTransition(notifyLoaded = true)
                 }
             }
@@ -1631,6 +1633,10 @@ open class ReaderPageImageView @JvmOverloads constructor(
 
                     val event = withTimeoutOrNull(500) {
                         cacheEvents.receive()
+                    }
+                    if (event is ImageEnhancementCache.CacheEvent.Saved) {
+                        EnhancementDiagnostics.trace(mId, cId, pIdx, pageVariant)
+                            ?.configured(configHash)?.record(DiagnosticStage.VIEWER_CACHE_EVENT)
                     }
                     shouldCheckCache = event is ImageEnhancementCache.CacheEvent.Saved ||
                         event is ImageEnhancementCache.CacheEvent.Skipped ||

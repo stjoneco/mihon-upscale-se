@@ -10,8 +10,9 @@ import kotlin.math.abs
 /** One worker; bitmap rows are read before writing, including when filtering in place. */
 internal object FastRestoration {
     const val PROFILE_MODE = 3
-    const val CACHE_KEY = "fast1-light-native"
+    const val CACHE_KEY = "fast2-edge-native"
     val available: Boolean get() = BuildConfig.DEBUG
+    enum class Recipe { BASELINE, EDGE, BALANCED }
 
     fun limitReason(width: Int, height: Int, maxSide: Int, heapBytes: Long): String? {
         val pixels = width.toLong() * height
@@ -33,6 +34,7 @@ internal object FastRestoration {
     suspend fun apply(
         source: Bitmap,
         deblock: Boolean = true,
+        recipe: Recipe = Recipe.BASELINE,
         timing: ((String, Long) -> Unit)? = null,
     ): Bitmap? {
         if (!supports(source) || source.width < 3 || source.height < 3) return null
@@ -84,7 +86,9 @@ internal object FastRestoration {
                         val high = maxOf(c, maxOf(l, r), maxOf(u, d))
                         val contrast = high - low
                         val detail = 4 * c - l - r - u - d
-                        val shift = if (smooth) {
+                        val shift = if (recipe != Recipe.BASELINE) {
+                            directionalShift(c, l, r, u, d, smooth)
+                        } else if (smooth) {
                             // Only weak discontinuities; no assumption about the origin of a JPEG grid.
                             if (contrast in 3..20) (-detail / 6).coerceIn(-3, 3) else 0
                         } else {
@@ -117,11 +121,36 @@ internal object FastRestoration {
                 timing?.invoke(if (smooth) "deblock" else "sharpen", System.nanoTime() - passStart)
                 return changed
             }
-            val softened = deblock && filter(smooth = true)
+            val softened = recipe != Recipe.EDGE && deblock && filter(smooth = true)
             keep = filter(smooth = false) || softened
             return result.takeIf { keep }
         } finally {
             if (!keep) result.recycle()
         }
+    }
+
+    private fun directionalShift(c: Int, l: Int, r: Int, u: Int, d: Int, smooth: Boolean): Int {
+        val horizontal = abs(r - l)
+        val vertical = abs(d - u)
+        val acrossX = horizontal >= vertical
+        val a = if (acrossX) l else u
+        val b = if (acrossX) r else d
+        val low = minOf(a, b)
+        val high = maxOf(a, b)
+        val contrast = high - low
+        val across = if (acrossX) vertical else horizontal
+        val detail = 2 * c - a - b
+        if (smooth) {
+            val sideA = if (acrossX) u else l
+            val sideB = if (acrossX) d else r
+            if (contrast !in 5..18 || maxOf(abs(c - sideA), abs(c - sideB)) > 2 ||
+                minOf(abs(c - a), abs(c - b)) > 1
+            ) return 0
+            return (-detail / 4).coerceIn(-3, 3)
+        }
+        // Restore a slope along its dominant axis; leave extrema, isolated lines
+        // and crossed textures alone rather than treating them as blur or noise.
+        if (contrast !in 20..192 || c <= low || c >= high || contrast * 3 < across * 4) return 0
+        return (detail / 3).coerceIn(-7, 7).coerceIn(low - c, high - c)
     }
 }

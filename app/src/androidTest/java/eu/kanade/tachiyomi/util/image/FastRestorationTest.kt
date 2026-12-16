@@ -21,6 +21,31 @@ import uy.kohesive.injekt.api.get
 @RunWith(AndroidJUnit4::class)
 class FastRestorationTest {
     @Test
+    fun edgeRecipeKeepsExtremaAndChromaWhileSharpeningASlope() = runBlocking {
+        val columns = intArrayOf(42, 42, 61, 130, 145, 145, 145)
+        val source = opaque(columns.size, 5)
+        source.setPixels(IntArray(columns.size * 5) {
+            val luma = columns[it % columns.size]
+            Color.rgb(luma + 10, luma, luma - 10)
+        }, 0, columns.size, 0, 0, columns.size, 5)
+        try {
+            val restored = requireNotNull(FastRestoration.apply(source, recipe = FastRestoration.Recipe.EDGE))
+            try {
+                assertEquals(source.getPixel(1, 2), restored.getPixel(1, 2))
+                assertEquals(source.getPixel(4, 2), restored.getPixel(4, 2))
+                val shoulder = restored.getPixel(2, 2)
+                assertEquals(54, Color.green(shoulder))
+                assertEquals(10, Color.red(shoulder) - Color.green(shoulder))
+                assertEquals(10, Color.green(shoulder) - Color.blue(shoulder))
+            } finally {
+                restored.recycle()
+            }
+        } finally {
+            source.recycle()
+        }
+    }
+
+    @Test
     fun weakStepChangesButBordersChromaAndSourceSurvive() = runBlocking {
         val source = opaque(7, 5)
         // Padded source rows and an odd bitmap width; the filter uses logical rows.

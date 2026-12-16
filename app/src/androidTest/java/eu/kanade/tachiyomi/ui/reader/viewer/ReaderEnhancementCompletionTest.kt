@@ -25,10 +25,13 @@ import eu.kanade.tachiyomi.util.qnn.QnnModelContexts
 import eu.kanade.tachiyomi.util.image.FastRestoration
 import eu.kanade.tachiyomi.util.waifu2x.DiagnosticStage
 import eu.kanade.tachiyomi.util.waifu2x.DiagnosticEvent
+import eu.kanade.tachiyomi.util.waifu2x.EnhancementAttempt
 import eu.kanade.tachiyomi.util.waifu2x.EnhancementDiagnostics
+import eu.kanade.tachiyomi.util.waifu2x.EnhancementOutcome
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancementCache
 import eu.kanade.tachiyomi.util.waifu2x.ImageEnhancer
 import eu.kanade.tachiyomi.util.waifu2x.Waifu2x
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -55,6 +58,98 @@ import java.util.concurrent.TimeUnit
 @RunWith(AndroidJUnit4::class)
 class ReaderEnhancementCompletionTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val perceptualInput get() = File(context.cacheDir, "perceptual-input.webp")
+
+    @Test
+    fun comparePerceptualRestorationAndCodec() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("perceptual") == "true")
+        val source = perceptualInput.readBytes()
+        val width = args.getString("viewportWidth", "0").toInt()
+        val dir = File(context.cacheDir, "se-perceptual-kernels").apply { mkdirs() }
+        val modes = listOf("original", "baseline", "edge", "balanced") +
+            if (width > 0) listOf("scale_edge", "baseline_scale_edge") else emptyList()
+        File(dir, "kernels.csv").bufferedWriter().use { csv ->
+            csv.appendLine("kind,variant,trial,width,height,decode_us,interp_us,copy_us,deblock_us,sharpen_us,elapsed_us,codec,bytes")
+            for (trial in 0..4) for (mode in modes) {
+                val start = System.nanoTime()
+                val decoded = requireNotNull(BitmapFactory.decodeByteArray(source, 0, source.size))
+                val decodeUs = (System.nanoTime() - start) / 1000
+                val times = mutableMapOf<String, Long>()
+                var restored = decoded
+                fun replace(next: Bitmap?) {
+                    if (next == null || next === restored) return
+                    if (restored !== decoded) restored.recycle()
+                    restored = next
+                }
+                val recordPass = { part: String, nanos: Long ->
+                    times[part] = (times[part] ?: 0) + nanos / 1000
+                }
+                val processing = System.nanoTime()
+                try {
+                    if (mode == "baseline" || mode == "baseline_scale_edge") {
+                        replace(FastRestoration.apply(restored, timing = recordPass))
+                    }
+                    if (mode.contains("scale")) {
+                        val scaleStart = System.nanoTime()
+                        val h = (restored.height.toLong() * width + restored.width / 2) / restored.width
+                        replace(Bitmap.createScaledBitmap(restored, width, h.toInt(), true))
+                        times["interp"] = (System.nanoTime() - scaleStart) / 1000
+                    }
+                    if (mode.contains("edge") || mode == "balanced") {
+                        val recipe = if (mode == "balanced") FastRestoration.Recipe.BALANCED else FastRestoration.Recipe.EDGE
+                        replace(FastRestoration.apply(restored, recipe = recipe, timing = recordPass))
+                    }
+                    val total = (System.nanoTime() - processing) / 1000
+                    val prefix = "$mode,$trial,${restored.width},${restored.height},$decodeUs,${times["interp"] ?: 0}," +
+                        "${times["copy"] ?: 0},${times["deblock"] ?: 0},${times["sharpen"] ?: 0}"
+                    csv.appendLine("filter,$prefix,$total,,")
+                    val formats = listOf(
+                        Triple("w90", Bitmap.CompressFormat.WEBP_LOSSY, 90),
+                        Triple("w95", Bitmap.CompressFormat.WEBP_LOSSY, 95),
+                        Triple("lossless", Bitmap.CompressFormat.WEBP_LOSSLESS, 100),
+                        Triple("png", Bitmap.CompressFormat.PNG, 100),
+                    )
+                    for ((codec, format, quality) in formats) {
+                        if (trial > 0 && (width > 0 || mode !in listOf("original", "baseline", "edge"))) continue
+                        val file = File(dir, "$mode-$codec.${if (codec == "png") "png" else "webp"}")
+                        val temp = File(dir, "measure.tmp")
+                        val encodedAt = System.nanoTime()
+                        temp.outputStream().use { check(restored.compress(format, quality, it)) }
+                        val elapsed = (System.nanoTime() - encodedAt) / 1000
+                        csv.appendLine("codec,$prefix,$elapsed,$codec,${temp.length()}")
+                        if (trial == 0) temp.copyTo(file, overwrite = true)
+                        temp.delete()
+                    }
+                    if (trial == 0 && width == 0 && mode in listOf("original", "baseline")) {
+                        capturePerceptualCache(restored, File(dir, "$mode-cache.webp"))
+                    }
+                } finally {
+                    if (restored !== decoded) restored.recycle()
+                    decoded.recycle()
+                }
+            }
+        }
+    }
+
+    private suspend fun capturePerceptualCache(source: Bitmap, destination: File) {
+        val manga = 9_000_041L
+        val chapter = System.nanoTime()
+        val done = CompletableDeferred<EnhancementOutcome>()
+        ImageEnhancementCache.init(context)
+        try {
+            check(ImageEnhancementCache.enqueueSaveToCache(
+                manga, chapter, 0, FastRestoration.CACHE_KEY,
+                requireNotNull(source.copy(Bitmap.Config.ARGB_8888, false)),
+                attempt = EnhancementAttempt { done.complete(it.outcome) },
+            ))
+            check(withTimeout(10_000) { done.await() } == EnhancementOutcome.SUCCESS)
+            requireNotNull(ImageEnhancementCache.getCachedImage(manga, chapter, 0, FastRestoration.CACHE_KEY))
+                .copyTo(destination, overwrite = true)
+        } finally {
+            ImageEnhancementCache.clearChapterCache(manga, chapter)
+        }
+    }
 
     @Test
     fun fastRestorationKeepsNonJpegAndReportsDeliberateSkip() {
@@ -134,11 +229,20 @@ class ReaderEnhancementCompletionTest {
         val args = InstrumentationRegistry.getArguments()
         val mode = args.getString("fastReader")
         assumeTrue(mode in setOf("original", "fast", "sustained"))
-        val (width, height) = args.getString("resolution", "600x900").split('x').map(String::toInt)
-        val webtoon = height > 1000
+        val perceptual = args.getString("perceptual") == "true"
+        val localSource = if (perceptual) perceptualInput.readBytes() else null
+        val (width, height) = if (localSource != null) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(localSource, 0, localSource.size, bounds)
+            listOf(bounds.outWidth, bounds.outHeight)
+        } else {
+            args.getString("resolution", "600x900").split('x').map(String::toInt)
+        }
+        val webtoon = if (perceptual) args.getString("webtoon") == "true" else height > 1000
         val enabled = mode != "original"
-        val source = benchmarkSource(width, height, if (webtoon) "blur" else "jpeg")
-        val output = File(context.cacheDir, "se-fast-reader/$mode-${width}x$height").apply { mkdirs() }
+        val source = localSource ?: benchmarkSource(width, height, if (webtoon) "blur" else "jpeg")
+        val suite = if (perceptual) "se-perceptual-reader" else "se-fast-reader"
+        val output = File(context.cacheDir, "$suite/$mode-${width}x$height-$webtoon").apply { mkdirs() }
         val thermal = context.getSystemService(PowerManager::class.java)
         val preferences = Injekt.get<ReaderPreferences>()
         val trials = if (mode == "sustained") 1 else 5
@@ -184,6 +288,15 @@ class ReaderEnhancementCompletionTest {
                             if (webtoon) scenario.onActivity {
                                 assertEquals(heightBefore, view.height)
                                 assertEquals(anchor, (view.parent as ScrollView).scrollY)
+                            }
+                            if (perceptual && !webtoon) {
+                                var viewport = ""
+                                scenario.onActivity {
+                                    val image = view.children.filterIsInstance<SubsamplingScaleImageView>().single()
+                                    viewport = "${view.width}x${view.height},${(image.scale * image.sWidth).toInt()}," +
+                                        "${view.display?.refreshRate}"
+                                }
+                                File(output, "viewport.txt").writeText(viewport)
                             }
                             val cache = requireNotNull(ImageEnhancementCache.getCachedImage(mangaId, chapterId, 0, hash))
                             cache.copyTo(File(output, "enhanced.webp"), overwrite = true)
