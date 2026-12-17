@@ -1,0 +1,13 @@
+kind,model,sample,trial,phase,input,output,displayed_width,backend,precision,tile,init_ms,native_ms,encode_w90_ms,source_bytes,w90_bytes,pss_kib,thermal,native_status,display_energy_gain_pct,display_energy_gain_w90_pct,psnr_native_vs_orig,psnr_w90_vs_png,mode,start_to_cache_ms,cache_to_draw_ms,original_to_draw_ms,outcome,failures,cancelled,stale
+kernel,sudo UltraCompact,1,0,cold,728x1030,1456x2060,1200,Vulkan fused,FP32,128,2168,30333,900,209208,732662,330857,0,0,44.5,43.8,26.72,30.39,,,,,,,,
+kernel,sudo UltraCompact,1,1,warm,728x1030,1456x2060,1200,Vulkan fused,FP32,128,13,30063,886,209208,732662,330091,0,0,44.5,43.8,26.72,30.39,,,,,,,,
+kernel,sudo UltraCompact,2,0,cold,800x1132,1600x2264,1200,Vulkan fused,FP32,128,3,35072,884,113796,413094,351542,0,0,53.2,52.5,29.44,34.57,,,,,,,,
+kernel,sudo UltraCompact,2,1,warm,800x1132,1600x2264,1200,Vulkan fused,FP32,128,2,36558,1413,113796,413094,339452,0,0,53.2,52.5,29.44,34.57,,,,,,,,
+kernel,sudo UltraCompact,5-03,0,cold,700x2000,1400x4000,1200,Vulkan fused,FP32,128,9,54747,1285,677215,461444,370546,0,0,32.5,31.7,31.55,36.09,,,,,,,,
+kernel,sudo UltraCompact,5-03,1,warm,700x2000,1400x4000,1200,Vulkan fused,FP32,128,3,53579,1286,677215,461444,370635,0,0,32.5,31.7,31.55,36.09,,,,,,,,
+kernel,Real-ESRGAN animevideov3,1,0,cold,728x1030,1456x2060,1200,Vulkan fused,FP32,128,2496,54695,852,209208,681726,339933,0,0,43.2,42.6,26.99,38.13,,,,,,,,
+kernel,Real-ESRGAN animevideov3,5-03,0,cold,700x2000,1400x4000,1200,Vulkan fused,FP32,128,0,97841,1200,677215,419262,365197,0,0,24.7,23.9,34.15,42.71,,,,,,,,
+reader,sudo UltraCompact,2,0,cold,800x1132,1600x2264,1200,Vulkan fused,FP32,128,1880,35184,894,,,350495,0,,,,,,pager,38094,740,38788,success;reason=cache_saved;retries=0,0,0,0
+reader,sudo UltraCompact,2,1,warm,800x1132,1600x2264,1200,Vulkan fused,FP32,128,3,35132,900,,,403138,0,,,,,,pager,36089,715,36783,success;reason=cache_saved;retries=0,0,0,0
+reader,sudo UltraCompact,5-03,0,cold,700x2000,1400x4000,1200,Vulkan fused,FP32,128,1870,54206,1288,,,346129,0,,,,,,webtoon,57487,437,57953,success;reason=cache_saved;retries=0,0,0,0
+reader,sudo UltraCompact,5-03,1,warm,700x2000,1400x4000,1200,Vulkan fused,FP32,128,3,54129,1308,,,414047,0,,,,,,webtoon,55551,434,56004,success;reason=cache_saved;retries=0,0,0,0

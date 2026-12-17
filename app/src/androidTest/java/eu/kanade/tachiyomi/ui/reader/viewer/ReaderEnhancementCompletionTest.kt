@@ -463,6 +463,78 @@ class ReaderEnhancementCompletionTest {
         }
     }
 
+    /** Native output of one bundled model on private real pages, before and after the cache encoder. */
+    @Test
+    fun validateRealNeural() {
+        val args = InstrumentationRegistry.getArguments()
+        val model = args.getString("neuralModel")?.toInt() ?: return
+        require(model == 18 || model == Waifu2x.MODEL_REAL_ESRGAN_ANIME)
+        val only = args.getString("neuralInputs")?.split(',')?.toSet()
+        val trials = args.getString("trials", "2").toInt().coerceIn(1, 3)
+        val input = File(context.cacheDir, "neural-input")
+        val out = File(context.cacheDir, "real-neural/$model").apply { mkdirs() }
+        val thermal = context.getSystemService(PowerManager::class.java)
+        Waifu2x.resetRealCugan()
+        try {
+            File(out, "kernels.csv").bufferedWriter().use { csv ->
+                csv.appendLine("model,image,trial,width,height,out_width,out_height,init_ms,native_ms,encode_w90_ms,w90_bytes,pss_kib,thermal,engine,status")
+                for (file in input.listFiles().orEmpty().filter { only == null || it.nameWithoutExtension in only }.sortedBy { it.name }) {
+                    val bytes = file.readBytes()
+                    for (trial in 0 until trials) {
+                        check(thermal.currentThermalStatus < PowerManager.THERMAL_STATUS_SEVERE)
+                        val decoded = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+                        val initAt = SystemClock.elapsedRealtime()
+                        // Conservative 1C configuration: Vulkan, FP32, scale 2, block 128, no ink or denoise.
+                        val ready = if (model == 18) {
+                            Waifu2x.initW2xEx(context, 18, scale = 2, tileSize = 128, precision = 1)
+                        } else {
+                            Waifu2x.initRealESRGAN(context, 2, tileSize = 128, precision = 1)
+                        }
+                        val initMs = SystemClock.elapsedRealtime() - initAt
+                        val observation = IntArray(5) { -1 }
+                        val nativeAt = SystemClock.elapsedRealtime()
+                        val result = if (!ready) null else if (model == 18) {
+                            Waifu2x.processW2xEx(decoded, trial, observation)
+                        } else {
+                            Waifu2x.processRealESRGAN(decoded, trial, observation)
+                        }
+                        val nativeMs = SystemClock.elapsedRealtime() - nativeAt
+                        val pss = android.os.Debug.getPss()
+                        val row = "$model,${file.nameWithoutExtension},$trial,${decoded.width},${decoded.height}"
+                        try {
+                            if (result == null) {
+                                // Keep the original and stop the batch; no repeated retries after a device loss.
+                                csv.appendLine("$row,,,$initMs,$nativeMs,,,$pss,${thermal.currentThermalStatus},${observation[0]},${observation[4]}")
+                                return
+                            }
+                            val temp = File(out, "w90.tmp")
+                            val encodeAt = SystemClock.elapsedRealtime()
+                            // Same call as the neural cache writer (lossy WebP 90).
+                            temp.outputStream().use { check(result.compress(Bitmap.CompressFormat.WEBP_LOSSY, 90, it)) }
+                            val encodeMs = SystemClock.elapsedRealtime() - encodeAt
+                            csv.appendLine(
+                                "$row,${result.width},${result.height},$initMs,$nativeMs,$encodeMs,${temp.length()},$pss," +
+                                    "${thermal.currentThermalStatus},${observation[0]},${observation[4]}",
+                            )
+                            if (trial == 0) {
+                                temp.copyTo(File(out, "${file.nameWithoutExtension}-w90.webp"), overwrite = true)
+                                File(out, "${file.nameWithoutExtension}.png").outputStream().use {
+                                    check(result.compress(Bitmap.CompressFormat.PNG, 100, it))
+                                }
+                            }
+                            temp.delete()
+                        } finally {
+                            result?.recycle()
+                            decoded.recycle()
+                        }
+                    }
+                }
+            }
+        } finally {
+            Waifu2x.resetRealCugan()
+        }
+    }
+
     @Test
     fun benchmarkBundledModel() {
         val arguments = InstrumentationRegistry.getArguments()
@@ -474,13 +546,22 @@ class ReaderEnhancementCompletionTest {
         val trials = arguments.getString("trials", "3").toInt()
         val sustainedSeconds = arguments.getString("seconds", "0").toInt()
         val sample = arguments.getString("sample", "jpeg")
+        val real = sample == "real"
+        val waitMs = arguments.getString("waitMs", "55000").toLong().coerceIn(55_000, 300_000)
         val name = arguments.getString("name", "screen")
         require(name.matches(Regex("[a-z0-9_-]+")))
         require(tile in setOf(64, 128, 192, 256) && (noise == 0 || model == 0 && noise == 1))
-        require(resolution.size == 2 && resolution[0] in 240..800 && resolution[1] in 360..1600)
+        require(real || resolution.size == 2 && resolution[0] in 240..800 && resolution[1] in 360..1600)
         require(trials in 1..20 && sustainedSeconds in 0..300)
-        val (width, height) = resolution
-        val source = benchmarkSource(width, height, sample)
+        val source = if (real) perceptualInput.readBytes() else benchmarkSource(resolution[0], resolution[1], sample)
+        val (width, height) = if (real) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(source, 0, source.size, bounds)
+            listOf(bounds.outWidth, bounds.outHeight)
+        } else {
+            resolution
+        }
+        val webtoon = if (real) arguments.getString("webtoon") == "true" else height > 1000
         val output = File(context.cacheDir, "se-model-benchmark/$name").apply { mkdirs() }
         val thermal = context.getSystemService(PowerManager::class.java)
         val preferences = Injekt.get<ReaderPreferences>()
@@ -500,17 +581,18 @@ class ReaderEnhancementCompletionTest {
                     withReader(
                         beforeDisplay = { _, _ -> EnhancementDiagnostics.start(context, preferences, null, null) },
                         model = model, tile = tile, noise = noise, width = width, height = height,
-                        sourceBytes = source, preserveNativeModel = true, webtoon = height > 1000,
+                        sourceBytes = source, preserveNativeModel = true, webtoon = webtoon,
+                        maxSize = if (real) 0 else 1600,
                     ) { scenario, view, mangaId, chapterId, _ ->
                         // Webtoon does not trigger a bitmap enhancement on the originals' first draw.
                         // Select the now-visible strip as in the existing Webtoon regression fixture.
-                        if (height > 1000) {
+                        if (webtoon) {
                             scenario.onActivity {
                                 view.onPageSelected(true)
                                 view.promoteEnhancementRequest()
                             }
                         }
-                        awaitReader(scenario, 55_000) {
+                        awaitReader(scenario, waitMs) {
                             check(thermal.currentThermalStatus < PowerManager.THERMAL_STATUS_SEVERE)
                             val events = EnhancementDiagnostics.snapshot()?.events.orEmpty()
                             check(events.none { it.stage == DiagnosticStage.OUTCOME && it.detail.startsWith("unknown;") }) {
@@ -908,6 +990,7 @@ class ReaderEnhancementCompletionTest {
         sourceBytes: ByteArray? = null,
         preserveNativeModel: Boolean = false,
         enhanced: Boolean = true,
+        maxSize: Int = 1600,
         verify: (ActivityScenario<MainActivity>, ReaderPageImageView, Long, Long, String) -> Unit,
     ) {
         val preferences = Injekt.get<ReaderPreferences>()
@@ -940,8 +1023,8 @@ class ReaderEnhancementCompletionTest {
             if (preserveNativeModel) {
                 set(preferences.realCuganFp16Arithmetic(), false)
                 set(preferences.realCuganPerformanceMode(), 0)
-                set(preferences.realCuganMaxSizeWidth(), 1600)
-                set(preferences.realCuganMaxSizeHeight(), 1600)
+                set(preferences.realCuganMaxSizeWidth(), maxSize)
+                set(preferences.realCuganMaxSizeHeight(), maxSize)
                 ImageEnhancer.reprioritizeAround(0)
             } else {
                 ImageEnhancer.reset(0)
