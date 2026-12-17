@@ -205,3 +205,29 @@ Earlier synthetic benchmark (1C, 600×900, native): Real-ESRGAN animevideov3
 `ultralight-neural-se.md` (1D) · `artcnn-integration-se.md` (1D.1). Each has a
 sanitized CSV with the raw measurements. The private evidence archives
 (real pages, comparison sheets, device traces) are **not** published.
+
+## Commit hashes in the documentation
+
+The reports and this file cite commit hashes from the private development
+repository. That repository was a shallow clone, so the public history was
+replayed without upstream ancestry: same files, authors, dates and messages,
+but new hashes. The upstream base keeps its original upstream hash
+(`b69635f62bc06add90e9780654a50b6ad3597dc0`, tag `v1.3.24` in
+HaoweiLi97/mihon_img_upscale); here it is the root commit `bf068b5`.
+
+| Development hash | Published hash | Commit |
+|---|---|---|
+| `b69635f` | `bf068b5` | Release Mihon Upscale 1.3.24 |
+| `d4c2419` | `a400b84` | Set up reproducible ARM64 baseline for Mihon Upscale SE |
+| `31be642` | `b705b28` | Add opt-in image enhancement diagnostics for Mihon Upscale SE |
+| `c7328cd` | `9f23fef` | Add optional Redmi Pad SE profile and viewport-aware resolution |
+| `3a51022` | `a384106` | Recover optional reader enhancement failures without blocking originals |
+| `127619a` | `1b9e921` | Benchmark bundled enhancement models on Redmi Pad SE |
+| `63138df` | `422e822` | Evaluate native-size CPU restoration in the SE debug reader |
+| `c30c91b` | `8cd21fc` | Evaluate edge-aware CPU restoration on authorized manhua in SE debug |
+| `8880123` | `ed8e963` | Keep Edge restoration intact in cache and show it without a cross-fade |
+| `ea05331` | `04eac3f` | Validate Edge restoration on real manhua and keep release 63 |
+| `34313e6` | `c4d3c4c` | Validate neural super-resolution on real manhua; keep release 63 |
+| `5f73c66` | `f0577ea` | Evaluate ultralight neural upscalers on real manhua; keep release 63 |
+| `984615c` | `d715baa` | Integrate ArtCNN C4F16 DS in SE debug builds; keep release 63 |
+| `bd221c2` | `2c25232` | Prepare Mihon Upscale SE for public, unmaintained release |

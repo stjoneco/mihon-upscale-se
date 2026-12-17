@@ -24,6 +24,9 @@ and `docs/`.
 | 2026-12-17 | `984615c` | 1D.1 | ArtCNN C4F16 DS integrated as model 20 and SE-profile model in debug builds; Edge removed from the selector. Real Webtoon reader showed memory growth and no before-display coverage, so release 63 was kept. | Debug only |
 | 2026-12-17 | — | Closure | Security, privacy and license audit; English handover docs; upstream publishing workflows and links removed. Development put on standby. | Documentation |
 
+Commit hashes above are from the development repository; see the mapping to
+published hashes in [PROJECT_STATUS.md](PROJECT_STATUS.md#commit-hashes-in-the-documentation).
+
 ## Upstream changelog (HaoweiLi97/mihon_img_upscale, inherited)
 
 All notable changes to this project will be documented in this file.
