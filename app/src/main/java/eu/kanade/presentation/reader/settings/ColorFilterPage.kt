@@ -34,6 +34,7 @@ import eu.kanade.tachiyomi.util.npu.NpuModelStatus
 import eu.kanade.tachiyomi.util.qnn.QnnModelContexts
 import eu.kanade.tachiyomi.util.waifu2x.Waifu2x
 import eu.kanade.tachiyomi.util.image.FastRestoration
+import eu.kanade.tachiyomi.util.waifu2x.EnhancementDiagnostics
 import eu.kanade.tachiyomi.util.waifu2x.SeProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -164,12 +165,7 @@ internal fun ColumnScope.ColorFilterPage(viewModel: ReaderSettingsViewModel) {
     val fastMode = FastRestoration.available && seMode == FastRestoration.PROFILE_MODE
     if (realCuganEnabled) {
         SettingsChipRow(MR.strings.reader_se_profile) {
-            val labels = buildList {
-                add(MR.strings.reader_se_off)
-                add(MR.strings.reader_se_automatic)
-                add(MR.strings.reader_se_restore)
-                if (FastRestoration.available) add(MR.strings.reader_se_fast)
-            }
+            val labels = listOf(MR.strings.reader_se_off, MR.strings.reader_se_automatic, MR.strings.reader_se_restore)
             labels.forEachIndexed { index, label ->
                 FilterChip(
                     selected = seMode == index,
@@ -180,7 +176,10 @@ internal fun ColumnScope.ColorFilterPage(viewModel: ReaderSettingsViewModel) {
         }
     }
     if (realCuganEnabled && seMode in 1..2) {
-        Text(stringResource(MR.strings.reader_se_preset), modifier = Modifier.padding(horizontal = 12.dp))
+        Text(
+            stringResource(MR.strings.reader_se_preset, EnhancementDiagnostics.modelName(SeProfile.MODEL, SeProfile.STYLE)),
+            modifier = Modifier.padding(horizontal = 12.dp),
+        )
         val pixelLimit by viewModel.preferences.sePixelLimit().collectAsState()
         SettingsChipRow(MR.strings.reader_se_pixel_limit) {
             SeProfile.pixelLimits.forEach { limit ->
@@ -204,6 +203,7 @@ internal fun ColumnScope.ColorFilterPage(viewModel: ReaderSettingsViewModel) {
     }
     if (realCuganEnabled && seMode !in 1..2 && !fastMode) {
         val realCuganModel by viewModel.preferences.realCuganModel().collectAsState()
+        val artCnn = realCuganModel == Waifu2x.MODEL_ARTCNN
         val realEsrganStyle by viewModel.preferences.realEsrganStyle().collectAsState()
         val realCuganNoiseLevel by viewModel.preferences.realCuganNoiseLevel().collectAsState()
         val realCuganScale by viewModel.preferences.realCuganScale().collectAsState()
@@ -319,7 +319,7 @@ internal fun ColumnScope.ColorFilterPage(viewModel: ReaderSettingsViewModel) {
                     16 to "AnimeJaNai v2 UltraCompact",
                     18 to "sudo UltraCompact",
                     Waifu2x.MODEL_SPAN_NOMOSUNI_PHOTO to "SPAN NomosUni Photo",
-                )
+                ) + if (FastRestoration.available) listOf(Waifu2x.MODEL_ARTCNN to Waifu2x.ARTCNN_NAME) else emptyList()
             }
             models.map { (modelId, name) ->
                 FilterChip(
@@ -484,7 +484,8 @@ internal fun ColumnScope.ColorFilterPage(viewModel: ReaderSettingsViewModel) {
                 val tileSize by viewModel.preferences.realCuganTileSize().collectAsState()
                 listOf(64, 96, 128, 192, 256).map { value ->
                     FilterChip(
-                        selected = tileSize == value,
+                        selected = (if (artCnn) SeProfile.TILE else tileSize) == value,
+                        enabled = !artCnn,
                         onClick = { viewModel.preferences.realCuganTileSize().set(value) },
                         label = { Text(value.toString()) },
                     )
@@ -493,12 +494,13 @@ internal fun ColumnScope.ColorFilterPage(viewModel: ReaderSettingsViewModel) {
         }
 
         val supportedPrecisions = when {
+            artCnn -> listOf(SeProfile.PRECISION)
             useQualcommNpu -> QnnModelContexts.supportedPrecisions(qnnModelName)
             useMediaTekNpu -> listOf(0)
             else -> listOf(0, 1, 3)
         }
         LaunchedEffect(processingBackend, qnnModelName, precision) {
-            if (precision !in supportedPrecisions) {
+            if (!artCnn && precision !in supportedPrecisions) {
                 viewModel.preferences.realCuganPrecision().set(
                     Waifu2x.resolvePrecision(
                         precision,
@@ -518,15 +520,15 @@ internal fun ColumnScope.ColorFilterPage(viewModel: ReaderSettingsViewModel) {
                 QnnModelContexts.PRECISION_W8A8 to "INT8 (W8A8)",
             ).filter { (value, _) -> value in supportedPrecisions }.map { (value, name) ->
                 FilterChip(
-                    selected = precision == value,
-                    enabled = !(useQualcommNpu && value == 0 && fp16Supported == false),
+                    selected = artCnn || precision == value,
+                    enabled = !artCnn && !(useQualcommNpu && value == 0 && fp16Supported == false),
                     onClick = { viewModel.preferences.realCuganPrecision().set(value) },
                     label = { Text(name) },
                 )
             }
         }
 
-        if (!useNpu && precision == 0) {
+        if (!artCnn && !useNpu && precision == 0) {
             CheckboxItem(
                 label = stringResource(MR.strings.reader_fp16_arithmetic),
                 pref = viewModel.preferences.realCuganFp16Arithmetic(),
@@ -535,13 +537,15 @@ internal fun ColumnScope.ColorFilterPage(viewModel: ReaderSettingsViewModel) {
 
         val processMaxWidth by viewModel.preferences.realCuganMaxSizeWidth().collectAsState()
         val processMaxHeight by viewModel.preferences.realCuganMaxSizeHeight().collectAsState()
-        ResolutionLimitFields(
-            heading = stringResource(MR.strings.reader_processing_resolution),
-            width = processMaxWidth,
-            height = processMaxHeight,
-            onWidthChange = { viewModel.preferences.realCuganMaxSizeWidth().set(it) },
-            onHeightChange = { viewModel.preferences.realCuganMaxSizeHeight().set(it) },
-        )
+        if (!artCnn) {
+            ResolutionLimitFields(
+                heading = stringResource(MR.strings.reader_processing_resolution),
+                width = processMaxWidth,
+                height = processMaxHeight,
+                onWidthChange = { viewModel.preferences.realCuganMaxSizeWidth().set(it) },
+                onHeightChange = { viewModel.preferences.realCuganMaxSizeHeight().set(it) },
+            )
+        }
 
         val skipMaxWidth by viewModel.preferences.realCuganSkipMaxSizeWidth().collectAsState()
         val skipMaxHeight by viewModel.preferences.realCuganSkipMaxSizeHeight().collectAsState()

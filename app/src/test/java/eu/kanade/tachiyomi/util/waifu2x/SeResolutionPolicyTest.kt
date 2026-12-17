@@ -128,11 +128,30 @@ class SeResolutionPolicyTest {
         assertEquals(Waifu2x.PROCESSING_BACKEND_VULKAN, SeProfile.BACKEND)
         assertEquals(1, SeProfile.PRECISION)
         assertFalse(SeProfile.FP16_ARITHMETIC)
-        assertEquals(Waifu2x.MODEL_REAL_ESRGAN_ANIME, SeProfile.MODEL)
+        assertEquals(
+            if (eu.kanade.tachiyomi.BuildConfig.DEBUG) Waifu2x.MODEL_ARTCNN else Waifu2x.MODEL_REAL_ESRGAN_ANIME,
+            SeProfile.MODEL,
+        )
         assertEquals(2, SeProfile.SCALE)
         assertEquals(128, SeProfile.TILE)
         assertEquals(0, SeProfile.NOISE)
         assertFalse(SeProfile.INK)
+    }
+
+    @Test
+    fun `ArtCNN cache identity uses its fixed execution settings and revisions`() {
+        val model = Waifu2x.MODEL_ARTCNN
+        val key = ImageEnhancementCache.getConfigHash(0, 2, model, precision = 1)
+        assertEquals(
+            key,
+            ImageEnhancementCache.getConfigHash(
+                3, 4, model, maxWidth = 600, tileSize = 256, precision = 0,
+                fp16Arithmetic = true, processingBackend = Waifu2x.PROCESSING_BACKEND_QUALCOMM_NPU, inkFilter = true,
+            ),
+        )
+        assertTrue(key.contains("artcnn-${Waifu2x.ARTCNN_REVISION}_w90"))
+        assertFalse(key == ImageEnhancementCache.getConfigHash(0, 2, 18, precision = 1))
+        assertEquals(2, ImageEnhancementCache.getEffectiveScale(model, 4))
     }
 
     private fun decide(

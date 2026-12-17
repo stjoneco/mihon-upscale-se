@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.util.waifu2x
 
+import eu.kanade.tachiyomi.BuildConfig
 import kotlin.math.roundToInt
 
 /** Physical pixels, bucketed to keep tiny layout changes out of cache identities. */
@@ -28,7 +29,7 @@ internal data class SeProfile(val mode: Mode, val megapixels: Int) {
         "se1-${mode.name.lowercase()}-p$megapixels-${viewport?.cacheId ?: "unknown"}_$base"
 
     companion object {
-        const val MODEL = Waifu2x.MODEL_REAL_ESRGAN_ANIME
+        val MODEL = if (BuildConfig.DEBUG) Waifu2x.MODEL_ARTCNN else Waifu2x.MODEL_REAL_ESRGAN_ANIME
         const val STYLE = Waifu2x.REAL_ESRGAN_STYLE_ANIME
         const val BACKEND = Waifu2x.PROCESSING_BACKEND_VULKAN
         const val SCALE = 2

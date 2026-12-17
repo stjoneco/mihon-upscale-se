@@ -248,7 +248,10 @@ internal object EnhancementDiagnostics {
             "se_profile_mode" to prefs.seProfileMode().get().toString(),
             "se_pixel_limit_mp" to prefs.sePixelLimit().get().toString(),
             "requested_backend" to if (fast) "CPU fast" else prefs.realCuganProcessingBackend().get().toString(),
-            "requested_model" to if (fast) "Fast Restoration (SE)" else modelName(prefs.realCuganModel().get(), prefs.realEsrganStyle().get()),
+            "requested_model" to if (fast) "Fast Restoration (SE)" else modelName(
+                if (prefs.seProfile() != null) SeProfile.MODEL else prefs.realCuganModel().get(),
+                prefs.realEsrganStyle().get(),
+            ),
             "requested_precision" to if (fast) "sRGB 8-bit" else prefs.realCuganPrecision().get().toString(),
             "requested_scale" to if (fast) "1" else prefs.realCuganScale().get().toString(),
             "noise" to prefs.realCuganNoiseLevel().get().toString(),
@@ -347,6 +350,7 @@ internal object EnhancementDiagnostics {
         3 -> "Waifu2x Nose"
         4 -> "Waifu2x"
         5 -> "Waifu2x Upconv7"
+        Waifu2x.MODEL_ARTCNN -> Waifu2x.ARTCNN_NAME
         else -> "model-$model"
     }
 }

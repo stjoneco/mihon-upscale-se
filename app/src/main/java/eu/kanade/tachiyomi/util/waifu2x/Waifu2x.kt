@@ -25,6 +25,9 @@ object Waifu2x {
     const val MODEL_REAL_ESRGAN_ANIME = 2
     const val MODEL_W2XEX_PHOTO_SMALL = 9
     const val MODEL_SPAN_NOMOSUNI_PHOTO = 19
+    const val MODEL_ARTCNN = 20
+    const val ARTCNN_NAME = "ArtCNN C4F16 DS 2×"
+    const val ARTCNN_REVISION = "w1-c1"
     const val REAL_ESRGAN_STYLE_ANIME = 0
     const val REAL_ESRGAN_STYLE_PHOTO = 1
 
@@ -488,6 +491,7 @@ object Waifu2x {
             MODEL_W2XEX_PHOTO_SMALL -> w2xExModel("Photo-Small-W2xEX", 2, "w2xex-esrgan")
             16 -> w2xExModel("animejanai-v2-ultra-compact-x2", 2, "animejanai-ncnn-vulkan")
             18 -> w2xExModel("2x-sudo-UltraCompact", 2, "sudo-ultracompact")
+            MODEL_ARTCNN -> w2xExModel("ArtCNN_C4F16_DS", 2, "artcnn/$ARTCNN_REVISION")
             MODEL_SPAN_NOMOSUNI_PHOTO ->
                 w2xExModel("2x-NomosUni-SPAN-multijpg-ldl", 2, "span-nomosuni", padding = 24)
             else -> null
@@ -509,19 +513,22 @@ object Waifu2x {
         processingBackend: Int = PROCESSING_BACKEND_VULKAN,
     ): Boolean = synchronized(this) {
         val selectedModel = w2xExModelFor(model) ?: return false
+        val artCnn = model == MODEL_ARTCNN
+        if (artCnn && !eu.kanade.tachiyomi.BuildConfig.DEBUG) return false
+        val effectiveTile = if (artCnn) SeProfile.TILE else tileSize
         val effectiveScale = selectedModel.scale
         val modelDir = extractModelsToCache(context, selectedModel.assetPath) ?: return false
         val modelStem = selectedModel.stem
         val resolvedBackend = resolveProcessingBackend(processingBackend, model, effectiveScale)
         val resolvedPrecision = resolvePrecision(precision, resolvedBackend, model, effectiveScale)
 
-        val config = W2xExConfig(model, effectiveScale, resolvedPrecision, fp16Arithmetic, resolvedBackend)
+        val config = W2xExConfig(model, effectiveScale, resolvedPrecision, !artCnn && fp16Arithmetic, resolvedBackend)
         if (lastW2xExConfig != config) {
             isW2xExInitialized = false
         }
 
         if (isW2xExInitialized) {
-            nativeUpdatePerformanceConfig(tileSleepMs, tileSize)
+            nativeUpdatePerformanceConfig(tileSleepMs, effectiveTile)
             return initializeBackend(
                 context,
                 resolvedBackend,
@@ -541,7 +548,7 @@ object Waifu2x {
         )
         if (isW2xExInitialized) {
             lastW2xExConfig = config
-            nativeUpdatePerformanceConfig(tileSleepMs, tileSize)
+            nativeUpdatePerformanceConfig(tileSleepMs, effectiveTile)
 
             isInitialized = false
             isRealCuganInitialized = false
@@ -1008,7 +1015,7 @@ object Waifu2x {
     // Preserve an explicit NPU choice even if the device/model cannot execute it.
     // Initialization then fails and the reader keeps the original image.
     fun resolveProcessingBackend(requestedBackend: Int, model: Int, scale: Int): Int =
-        requestedBackend.takeIf { it in PROCESSING_BACKEND_VULKAN..PROCESSING_BACKEND_MEDIATEK_NPU }
+        requestedBackend.takeIf { model != MODEL_ARTCNN && it in PROCESSING_BACKEND_VULKAN..PROCESSING_BACKEND_MEDIATEK_NPU }
             ?: PROCESSING_BACKEND_VULKAN
 
     fun resolvePrecision(
@@ -1018,6 +1025,7 @@ object Waifu2x {
         scale: Int,
         realEsrganStyle: Int = REAL_ESRGAN_STYLE_ANIME,
     ): Int {
+        if (model == MODEL_ARTCNN) return SeProfile.PRECISION
         if (processingBackend == PROCESSING_BACKEND_QUALCOMM_NPU) {
             // Keep the requested mode stable for page caches. QNN initialization handles device fallback.
             // Migrate the retired local W8A16 setting (4) only for an INT8-capable model.

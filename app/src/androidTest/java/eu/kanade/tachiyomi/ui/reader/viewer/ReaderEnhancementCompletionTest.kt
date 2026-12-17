@@ -468,7 +468,7 @@ class ReaderEnhancementCompletionTest {
     fun validateRealNeural() {
         val args = InstrumentationRegistry.getArguments()
         val model = args.getString("neuralModel")?.toInt() ?: return
-        require(model in setOf(8, 18, Waifu2x.MODEL_REAL_ESRGAN_ANIME))
+        require(model in setOf(8, 18, Waifu2x.MODEL_REAL_ESRGAN_ANIME, Waifu2x.MODEL_ARTCNN))
         val only = args.getString("neuralInputs")?.split(',')?.toSet()
         val trials = args.getString("trials", "2").toInt().coerceIn(1, 5)
         val seconds = args.getString("seconds", "0").toInt().coerceIn(0, 360)
@@ -546,7 +546,7 @@ class ReaderEnhancementCompletionTest {
     fun benchmarkBundledModel() {
         val arguments = InstrumentationRegistry.getArguments()
         val model = arguments.getString("model")?.toInt() ?: return
-        require(model in setOf(0, 2, 5, 8, 18))
+        require(model in setOf(0, 2, 5, 8, 18, Waifu2x.MODEL_ARTCNN))
         val tile = arguments.getString("tile", "128").toInt()
         val noise = arguments.getString("noise", "0").toInt()
         val resolution = arguments.getString("resolution", "480x720").split('x').map(String::toInt)
@@ -805,17 +805,17 @@ class ReaderEnhancementCompletionTest {
     }
 
     @Test
-    fun seProfileUsesAnimeFp32AndDrawsTheSizedCache() {
-        withSeProfile(1, 48, 64) { scenario, _, events ->
+    fun seProfileUsesArtCnnFp32AndDrawsTheSizedCache() {
+        withSeProfile(1, 49, 65) { scenario, _, events ->
             awaitReader(scenario) { events().any { it.stage == DiagnosticStage.ENHANCED_DRAWN } }
             val trace = events()
-            assertTrue(trace.any { it.stage == DiagnosticStage.CONFIGURATION && "Real-ESRGAN animevideov3" in it.detail })
+            assertTrue(trace.any { it.stage == DiagnosticStage.CONFIGURATION && Waifu2x.ARTCNN_NAME in it.detail })
             assertTrue(trace.any {
                 it.stage == DiagnosticStage.ENGINE && it.detail.startsWith("Vulkan") &&
                     "precision=1;fp16_storage_enabled=0;fp16_arithmetic_enabled=0" in it.detail
             })
-            assertTrue(trace.any { it.stage == DiagnosticStage.PREPARED && it.width == 48 && it.height == 64 })
-            assertTrue(trace.any { it.stage == DiagnosticStage.SAVED && it.width == 96 && it.height == 128 })
+            assertTrue(trace.any { it.stage == DiagnosticStage.PREPARED && it.width == 49 && it.height == 65 })
+            assertTrue(trace.any { it.stage == DiagnosticStage.SAVED && it.width == 98 && it.height == 130 })
             assertTrue(trace.any { it.stage == DiagnosticStage.RECOVERED })
         }
     }
@@ -866,7 +866,7 @@ class ReaderEnhancementCompletionTest {
                 awaitReader(scenario) { events().any { it.stage == DiagnosticStage.ENHANCED_DRAWN } }
                 val trace = events()
                 fun event(stage: DiagnosticStage) = trace.first { it.stage == stage }
-                assertTrue("Real-ESRGAN animevideov3" in event(DiagnosticStage.CONFIGURATION).detail)
+                assertTrue(Waifu2x.ARTCNN_NAME in event(DiagnosticStage.CONFIGURATION).detail)
                 val input = event(DiagnosticStage.PREPARED)
                 val native = event(DiagnosticStage.PROCESSED)
                 val saved = event(DiagnosticStage.SAVED)
@@ -900,7 +900,7 @@ class ReaderEnhancementCompletionTest {
             withReader(
                 beforeDisplay = { _, _ -> EnhancementDiagnostics.start(context, preferences, null, null) },
                 width = width, height = height, seMode = mode, webtoon = webtoon,
-                sizedFrame = true, tile = 128, model = Waifu2x.MODEL_REAL_ESRGAN_ANIME,
+                sizedFrame = true, tile = 128, model = Waifu2x.MODEL_ARTCNN,
             ) { scenario, view, _, _, _ ->
                 verify(scenario, view) { requireNotNull(EnhancementDiagnostics.snapshot()).events }
             }

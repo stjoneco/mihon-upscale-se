@@ -1235,7 +1235,7 @@
     <string name="reader_se_automatic">Automatic by resolution</string>
     <string name="reader_se_restore">Explicit restoration</string>
     <string name="reader_se_pixel_limit">Maximum native output pixels</string>
-    <string name="reader_se_preset">Real-ESRGAN animevideov3 · 2× · Vulkan FP32 · tile 128. Your manual settings are retained.</string>
+    <string name="reader_se_preset">%1$s · Vulkan FP32 · tile 128. Your manual settings are retained.</string>
     <string name="reader_diagnostics">Performance diagnostics</string>
     <string name="reader_diagnostics_start">Start measurement</string>
     <string name="reader_diagnostics_stop">End measurement</string>

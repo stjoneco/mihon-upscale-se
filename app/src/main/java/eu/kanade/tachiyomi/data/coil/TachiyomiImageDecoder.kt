@@ -55,6 +55,13 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
         val attempt = options.enhancementAttempt
         val settings = if (options.enhanced) Injekt.get<ReaderPreferences>() else null
         val profile = settings?.seProfile()
+        val artCnn = settings != null &&
+            (if (profile != null) SeProfile.MODEL else settings.realCuganModel().get()) == Waifu2x.MODEL_ARTCNN
+        val resolutionGuard = profile ?: if (artCnn) {
+            SeProfile(SeProfile.Mode.RESTORE, SeProfile.DEFAULT_MEGAPIXELS)
+        } else {
+            null
+        }
         val viewport = options.enhancementViewport
         val requestConfig = settings?.let { ImageEnhancementCache.getConfigHash(it, viewport, profile) }
         val fast = requestConfig != null && FastRestoration.isKey(requestConfig)
@@ -97,11 +104,11 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                     diagnostic?.record(DiagnosticStage.RESOLUTION, fastLimit ?: "fast_native_size", width, height)
                     return if (fastLimit == null) 1 else Integer.highestOneBit(maxOf(width, height) / 256).coerceAtLeast(1)
                 }
-                if (profile == null || staleConfig || cacheReadFailed || settings.realCuganEnabled().get() != true) return null
+                if (resolutionGuard == null || staleConfig || cacheReadFailed || settings?.realCuganEnabled()?.get() != true) return null
                 val decision = SeResolutionPolicy.decide(
                     SeResolutionPolicy.Size(width, height),
-                    viewport,
-                    profile,
+                    viewport.takeIf { profile != null },
+                    resolutionGuard,
                     GLUtil.DEVICE_TEXTURE_LIMIT,
                     Runtime.getRuntime().maxMemory(),
                     if (options.bitmapConfig == Bitmap.Config.RGBA_F16) 8 else 4,
@@ -109,7 +116,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                 profileDecision = decision
                 diagnostic?.record(
                     DiagnosticStage.RESOLUTION,
-                    "profile=redmi_pad_se;mode=${profile.mode};reason=${decision.reason};" +
+                    "profile=${if (profile != null) "redmi_pad_se" else "artcnn_manual"};mode=${resolutionGuard.mode};reason=${decision.reason};" +
                         "display=${decision.display?.let { "${it.width}x${it.height}" } ?: "unknown"};" +
                         "target=${decision.output?.let { "${it.width}x${it.height}" } ?: "original"}",
                     width, height,
@@ -303,7 +310,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                 try {
                                     val model = if (profile != null) SeProfile.MODEL else preferences.realCuganModel().get()
                                     val realEsrganStyle = if (profile != null) SeProfile.STYLE else preferences.realEsrganStyle().get()
-                                    val noise = if (profile != null) SeProfile.NOISE else preferences.realCuganNoiseLevel().get()
+                                    val noise = if (profile != null || artCnn) SeProfile.NOISE else preferences.realCuganNoiseLevel().get()
                                     val scale = if (profile != null) SeProfile.SCALE else preferences.realCuganScale().get()
 
                                     // --- Resolution Limits / Prescale ---
@@ -312,12 +319,13 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                     val skipMaxWidth = preferences.realCuganSkipMaxSizeWidth().get()
                                     val skipMaxHeight = preferences.realCuganSkipMaxSizeHeight().get()
                                     val planned = profileDecision
-                                    var shouldSkipEnhancement = profile != null && planned?.output == null
+                                    val unsupportedArtCnnColor = artCnn && bitmap.colorSpace?.isSrgb != true
+                                    var shouldSkipEnhancement = (resolutionGuard != null && planned?.output == null) || unsupportedArtCnnColor
                                     if (shouldSkipEnhancement) {
                                         currentCoroutineContext().ensureActive()
-                                        val reason = planned?.reason ?: "source_dimensions_unknown"
+                                        val reason = if (unsupportedArtCnnColor) "artcnn_non_srgb" else planned?.reason ?: "source_dimensions_unknown"
                                         val outcome = when (reason) {
-                                            "adequate_resolution", "pixel_limit", "texture_limit" -> EnhancementOutcome.DELIBERATE_SKIP
+                                            "adequate_resolution", "pixel_limit", "texture_limit", "artcnn_non_srgb" -> EnhancementOutcome.DELIBERATE_SKIP
                                             "memory_budget" -> EnhancementOutcome.MEMORY_PRESSURE
                                             else -> EnhancementOutcome.UNKNOWN
                                         }
@@ -348,8 +356,8 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                         2 -> 15
                                         else -> 0
                                     }
-                                    val tileSize = if (profile != null) SeProfile.TILE else preferences.realCuganTileSize().get().coerceAtLeast(32)
-                                    val fp16Arithmetic = if (profile != null) SeProfile.FP16_ARITHMETIC else preferences.realCuganFp16Arithmetic().get()
+                                    val tileSize = if (profile != null || artCnn) SeProfile.TILE else preferences.realCuganTileSize().get().coerceAtLeast(32)
+                                    val fp16Arithmetic = if (profile != null || artCnn) SeProfile.FP16_ARITHMETIC else preferences.realCuganFp16Arithmetic().get()
                                     val requestedBackend = if (profile != null) SeProfile.BACKEND else preferences.realCuganProcessingBackend().get()
                                     val requestedPrecision = if (profile != null) SeProfile.PRECISION else preferences.realCuganPrecision().get()
 
@@ -400,7 +408,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                             diagnostic?.record(DiagnosticStage.ELIGIBLE)
                                             diagnostic?.record(DiagnosticStage.PREPARE_STARTED)
                                         }
-                                        if (!shouldSkipEnhancement && profile == null) {
+                                        if (!shouldSkipEnhancement && profile == null && !artCnn) {
                                             val hasProcessMaxResolution = processMaxWidth > 0 || processMaxHeight > 0
                                             val widthRatio = if (processMaxWidth > 0) {
                                                 processMaxWidth / bitmap.width.toFloat()
@@ -555,7 +563,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
                                                 var ownsResult = true
                                                 try {
                                                     currentCoroutineContext().ensureActive()
-                                                    if (profile == null) {
+                                                    if (profile == null && !artCnn) {
                                                         result = ImageFilter.applyInkFilterIfEnabled(processed, preferences)
                                                     }
                                                     if (result !== processed && !processed.isRecycled) {
@@ -564,7 +572,7 @@ class TachiyomiImageDecoder(private val resources: ImageSource, private val opti
 
                                                     // --- Output Resolution Limit (prevent Canvas errors) ---
                                                     val textureLimit = GLUtil.DEVICE_TEXTURE_LIMIT
-                                                    val target = planned?.output
+                                                    val target = planned?.output.takeIf { profile != null }
                                                     if (target != null && target.width <= result.width && target.height <= result.height &&
                                                         (target.width != result.width || target.height != result.height)
                                                     ) {

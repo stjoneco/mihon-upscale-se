@@ -719,6 +719,7 @@ object ImageEnhancementCache {
             realEsrganStyle,
         )
         val modelRevision = buildString {
+            if (model == Waifu2x.MODEL_ARTCNN) append("_artcnn-${Waifu2x.ARTCNN_REVISION}")
             if (
                 model == Waifu2x.MODEL_REAL_ESRGAN_ANIME &&
                 realEsrganStyle == Waifu2x.REAL_ESRGAN_STYLE_PHOTO &&
@@ -740,6 +741,9 @@ object ImageEnhancementCache {
             if (model == 1 || (model == 0 && noise == 3)) {
                 append("_tv$REAL_CUGAN_TEXTURE_OCCUPANCY_REVISION")
             }
+        }
+        if (model == Waifu2x.MODEL_ARTCNN) {
+            return "m${model}_x${effectiveScale}_sw${skipMaxWidth}_sh${skipMaxHeight}_t${SeProfile.TILE}_p${resolvedPrecision}_b${resolvedBackend}${modelRevision}_w90_dv${ENHANCEMENT_INPUT_DECODE_REVISION}_nv$MONOCHROME_INPUT_NORMALIZATION_REVISION"
         }
         return "${noise}x${effectiveScale}_m${model}_rs${realEsrganStyle}_w${maxWidth}_h${maxHeight}_sw${skipMaxWidth}_sh${skipMaxHeight}_t${tileSize}_p${resolvedPrecision}_fa${if (fp16Arithmetic) 1 else 0}_b${resolvedBackend}${modelRevision}_dv$ENHANCEMENT_INPUT_DECODE_REVISION" +
             "_nv$MONOCHROME_INPUT_NORMALIZATION_REVISION" +
