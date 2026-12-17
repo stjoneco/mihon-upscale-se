@@ -468,9 +468,11 @@ class ReaderEnhancementCompletionTest {
     fun validateRealNeural() {
         val args = InstrumentationRegistry.getArguments()
         val model = args.getString("neuralModel")?.toInt() ?: return
-        require(model == 18 || model == Waifu2x.MODEL_REAL_ESRGAN_ANIME)
+        require(model in setOf(8, 18, Waifu2x.MODEL_REAL_ESRGAN_ANIME))
         val only = args.getString("neuralInputs")?.split(',')?.toSet()
-        val trials = args.getString("trials", "2").toInt().coerceIn(1, 3)
+        val trials = args.getString("trials", "2").toInt().coerceIn(1, 5)
+        val seconds = args.getString("seconds", "0").toInt().coerceIn(0, 360)
+        val save = seconds == 0
         val input = File(context.cacheDir, "neural-input")
         val out = File(context.cacheDir, "real-neural/$model").apply { mkdirs() }
         val thermal = context.getSystemService(PowerManager::class.java)
@@ -478,29 +480,34 @@ class ReaderEnhancementCompletionTest {
         try {
             File(out, "kernels.csv").bufferedWriter().use { csv ->
                 csv.appendLine("model,image,trial,width,height,out_width,out_height,init_ms,native_ms,encode_w90_ms,w90_bytes,pss_kib,thermal,engine,status")
-                for (file in input.listFiles().orEmpty().filter { only == null || it.nameWithoutExtension in only }.sortedBy { it.name }) {
-                    val bytes = file.readBytes()
+                // 1C synthetic JPEG 240×360 as the reproducible screening input.
+                val inputs = input.listFiles().orEmpty().filter { only == null || it.nameWithoutExtension in only }
+                    .sortedBy { it.name }.map { it.nameWithoutExtension to it.readBytes() } +
+                    if (only != null && "synthetic240" in only) listOf("synthetic240" to benchmarkSource(240, 360, "jpeg")) else emptyList()
+                val started = SystemClock.elapsedRealtime()
+                var round = 0
+                do for ((name, bytes) in inputs) {
                     for (trial in 0 until trials) {
                         check(thermal.currentThermalStatus < PowerManager.THERMAL_STATUS_SEVERE)
                         val decoded = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
                         val initAt = SystemClock.elapsedRealtime()
                         // Conservative 1C configuration: Vulkan, FP32, scale 2, block 128, no ink or denoise.
-                        val ready = if (model == 18) {
-                            Waifu2x.initW2xEx(context, 18, scale = 2, tileSize = 128, precision = 1)
+                        val ready = if (Waifu2x.isW2xExModel(model)) {
+                            Waifu2x.initW2xEx(context, model, scale = 2, tileSize = 128, precision = 1)
                         } else {
                             Waifu2x.initRealESRGAN(context, 2, tileSize = 128, precision = 1)
                         }
                         val initMs = SystemClock.elapsedRealtime() - initAt
                         val observation = IntArray(5) { -1 }
                         val nativeAt = SystemClock.elapsedRealtime()
-                        val result = if (!ready) null else if (model == 18) {
+                        val result = if (!ready) null else if (Waifu2x.isW2xExModel(model)) {
                             Waifu2x.processW2xEx(decoded, trial, observation)
                         } else {
                             Waifu2x.processRealESRGAN(decoded, trial, observation)
                         }
                         val nativeMs = SystemClock.elapsedRealtime() - nativeAt
                         val pss = android.os.Debug.getPss()
-                        val row = "$model,${file.nameWithoutExtension},$trial,${decoded.width},${decoded.height}"
+                        val row = "$model,$name,${round * trials + trial},${decoded.width},${decoded.height}"
                         try {
                             if (result == null) {
                                 // Keep the original and stop the batch; no repeated retries after a device loss.
@@ -516,9 +523,9 @@ class ReaderEnhancementCompletionTest {
                                 "$row,${result.width},${result.height},$initMs,$nativeMs,$encodeMs,${temp.length()},$pss," +
                                     "${thermal.currentThermalStatus},${observation[0]},${observation[4]}",
                             )
-                            if (trial == 0) {
-                                temp.copyTo(File(out, "${file.nameWithoutExtension}-w90.webp"), overwrite = true)
-                                File(out, "${file.nameWithoutExtension}.png").outputStream().use {
+                            if (trial == 0 && save) {
+                                temp.copyTo(File(out, "$name-w90.webp"), overwrite = true)
+                                File(out, "$name.png").outputStream().use {
                                     check(result.compress(Bitmap.CompressFormat.PNG, 100, it))
                                 }
                             }
@@ -528,7 +535,7 @@ class ReaderEnhancementCompletionTest {
                             decoded.recycle()
                         }
                     }
-                }
+                } while (++round > 0 && SystemClock.elapsedRealtime() - started < seconds * 1000L)
             }
         } finally {
             Waifu2x.resetRealCugan()
@@ -539,7 +546,7 @@ class ReaderEnhancementCompletionTest {
     fun benchmarkBundledModel() {
         val arguments = InstrumentationRegistry.getArguments()
         val model = arguments.getString("model")?.toInt() ?: return
-        require(model in setOf(0, 2, 5, 18))
+        require(model in setOf(0, 2, 5, 8, 18))
         val tile = arguments.getString("tile", "128").toInt()
         val noise = arguments.getString("noise", "0").toInt()
         val resolution = arguments.getString("resolution", "480x720").split('x').map(String::toInt)
