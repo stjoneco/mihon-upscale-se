@@ -277,4 +277,4 @@ máxima limpieza para páginas muy degradadas o preparación de capítulos.
   instalación de referencia (código 60) no se tocó.
 - [CSV](ultralight-neural-se.csv): 145 filas, sin píxeles ni rutas.
   Láminas, salidas, modelos ncnn y trazas en
-  `~/Descargas/mihon-se-1d-evidencia-local.zip`, fuera de Git.
+  un archivo local privado (`mihon-se-1d-evidencia-local.zip`), no publicado.

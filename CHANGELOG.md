@@ -1,5 +1,31 @@
 # Changelog
 
+## Mihon Upscale SE (this fork)
+
+Fork-specific milestones, oldest first. "Local build" means an APK signed and
+installed on the test tablet; **no Mihon Upscale SE release was ever published
+on GitHub.** "Debug only" code is compiled out of, or disabled in, release
+builds. Details and measurements are in [PROJECT_STATUS.md](PROJECT_STATUS.md)
+and `docs/`.
+
+| Date | Commit | Phase | Change | Status |
+|---|---|---|---|---|
+| 2026-12-11 | `d4c2419` | 0A | Reproducible ARM64-only build from upstream `v1.3.24`. Bundled ncnn, no QNN SDK required, package `app.mihon.upscale.se`, own signing key. | Local build, versionCode 60 |
+| 2026-12-11 | `31be642` | 0B | Opt-in anonymous performance diagnostics with CSV export. | Local build, versionCode 61 |
+| 2026-12-11 | `c7328cd` | 1A | Optional Redmi Pad SE profile (Real-ESRGAN animevideov3 2×, Vulkan FP32, tile 128) and viewport-aware output resolution. | Local build, versionCode 62 |
+| 2026-12-11 | `3a51022` | 1B | Failure recovery: typed outcomes, bounded retry, cache integrity, original always readable. | **Local build, versionCode 63 — last release build** |
+| 2026-12-11 | `127619a` | 1C | Benchmark of the bundled models on the device (test fixtures and report only). | Experiment |
+| 2026-12-12 | `63138df` | 3A | Native-size CPU restoration ("Edge" precursor) in the debug reader. | Debug only |
+| 2026-12-16 | `c30c91b` | 3A.1 | Edge-aware CPU restoration evaluated on a real page. | Debug only |
+| 2026-12-16 | `8880123` | 2B | WebP95 cache and immediate swap for Edge results. | Debug only |
+| 2026-12-16 | `ea05331` | 2B.1 | Edge validated on 8 real pages: no perceptible improvement. Release 63 kept. | Experiment |
+| 2026-12-16 | `34313e6` | 1C.1 | Neural upscaling validated on real pages: visible improvement, too slow. | Experiment |
+| 2026-12-16 | `5f73c66` | 1D | Ultralight models (Omni Mini V2, ACNet, ArtCNN) evaluated; ArtCNN C4F16 DS selected. | Experiment |
+| 2026-12-17 | `984615c` | 1D.1 | ArtCNN C4F16 DS integrated as model 20 and SE-profile model in debug builds; Edge removed from the selector. Real Webtoon reader showed memory growth and no before-display coverage, so release 63 was kept. | Debug only |
+| 2026-12-17 | — | Closure | Security, privacy and license audit; English handover docs; upstream publishing workflows and links removed. Development put on standby. | Documentation |
+
+## Upstream changelog (HaoweiLi97/mihon_img_upscale, inherited)
+
 All notable changes to this project will be documented in this file.
 
 The format is a modified version of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).

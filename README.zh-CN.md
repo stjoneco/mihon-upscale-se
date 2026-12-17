@@ -1,3 +1,8 @@
+> [!NOTE]
+> This is the inherited README of the upstream fork (HaoweiLi97/mihon_img_upscale). It describes upstream, not Mihon Upscale SE, whose project is unmaintained. See [README.md](README.md).
+>
+> 这是上游项目的 README，描述的是上游项目而非 Mihon Upscale SE（本项目已停止维护）。请参阅 [README.md](README.md)。
+
 # Mihon_img_upscale
 
 ## 本地漫画浏览

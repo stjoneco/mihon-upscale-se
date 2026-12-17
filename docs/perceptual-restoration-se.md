@@ -196,8 +196,7 @@ No se mantiene un segundo modo: Balanced no aporta diferencia útil y la
 variante con escala casi triplica coste y píxeles. No hay versión 64.
 
 **Evaluación en la tablet sin ADB:** copia
-`mihon-se-3a1-evidencia-local.zip` (en Descargas del ordenador, fuera de
-Git) a la tablet y extrae `visual/ciega`. Abre `01.png` y `02.png` en la
+`mihon-se-3a1-evidencia-local.zip` (archivo local privado, no publicado) a la tablet y extrae `visual/ciega`. Abre `01.png` y `02.png` en la
 Galería, a pantalla completa y con el mismo zoom; después los recortes
 `region-*.png`. Anota cuál prefieres por región o «sin diferencia» antes
 de abrir `visual/clave-ciega.txt`. Para lectura real, instala el APK

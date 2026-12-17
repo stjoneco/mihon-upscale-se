@@ -29,3 +29,17 @@ __pycache__/
 
 # macOS specific files
 .DS_Store
+
+# Mihon Upscale SE: private or machine-specific material (never publish)
+*.aab
+*.pem
+*.key
+*.der
+.env
+.env.*
+# Local test evidence: real manga/manhua pages, comparisons, device traces
+*evidencia*.zip
+*evidence*.zip
+mihon-se-diagnostics.csv
+*.logcat
+/captures/

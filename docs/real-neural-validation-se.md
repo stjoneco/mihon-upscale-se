@@ -209,4 +209,4 @@ mejora manual de la página visible. Edge puede retirarse del `.dev`.
   correctos. La instalación de referencia (código 60) no se tocó.
 - [CSV](real-neural-validation-se.csv): una fila por inferencia o pasada
   de lector, sin píxeles ni rutas. Imágenes, láminas y trazas en
-  `~/Descargas/mihon-se-1c1-evidencia-local.zip`, fuera de Git.
+  un archivo local privado (`mihon-se-1c1-evidencia-local.zip`), no publicado.

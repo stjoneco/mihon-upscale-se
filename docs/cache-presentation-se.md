@@ -176,7 +176,7 @@ que decodifica desde flujo; se aplaza por invasivo.
   instalación release (código 60) no se tocó.
 - [CSV](cache-presentation-se.csv): kernels, códecs y páginas, sin
   píxeles ni rutas al contenido. Las imágenes están en
-  `~/Descargas/mihon-se-2b-evidencia-local.zip`, fuera de Git.
+  un archivo local privado (`mihon-se-2b-evidencia-local.zip`), no publicado.
 
 ## Clasificación y siguiente fase
 

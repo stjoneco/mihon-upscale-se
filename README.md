@@ -1,127 +1,124 @@
-# Mihon_img_upscale
+# Mihon Upscale SE
 
-English | [简体中文](README.zh-CN.md)
+> [!IMPORTANT]
+> **Project status: On standby / Unmaintained**
+>
+> Mihon Upscale SE is an experimental personal project created primarily using AI coding agents. It was developed specifically for the Xiaomi Redmi Pad SE (Snapdragon 680 / Adreno 610), with the goal of improving low-resolution manhua and manhwa while maintaining a responsive reading experience.
+>
+> Active development has been suspended indefinitely, and this project will most likely remain unmaintained. It is shared as-is in case someone with the same device or similar hardware finds the implementation or research useful.
+>
+> This is an unofficial fork, not an official Mihon project. Compatibility with other devices is not guaranteed.
 
-A [Mihon](https://github.com/mihonapp/mihon) fork with AI image enhancement, Vulkan GPU acceleration, Qualcomm and MediaTek NPU backends, and book page turns.
+An Android manga reader based on
+[HaoweiLi97/mihon_img_upscale](https://github.com/HaoweiLi97/mihon_img_upscale)
+`v1.3.24`, itself a fork of [Mihon](https://github.com/mihonapp/mihon). It adds
+image enhancement with ncnn/Vulkan. This fork adds device-specific tuning,
+diagnostics and on-device measurements for one tablet.
 
-[Download the latest release](https://github.com/HaoweiLi97/mihon_img_upscale/releases/latest) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/HaoweiLi97/mihon_img_upscale/issues)
+No APKs are published. Build from source if you want to try it.
 
-<p align="center">
-  <img width="350" alt="Mihon AI image enhancement preview" src="https://github.com/user-attachments/assets/c5d68b57-d93d-4a6e-b426-b8624ebcc5e8">
-</p>
+## Target hardware
 
-## Installation
+Xiaomi Redmi Pad SE 11" (`xun`): Snapdragon 680, Adreno 610 (Vulkan 1.1.128,
+no FP16 storage or arithmetic), ARM64, about 4 GB RAM, 1200×1920 display.
+Tested only on Android 15 (HyperOS `OS2.0.209.0.VMUMIXM`). Builds are
+`arm64-v8a` only.
 
-Requires **Android 8.0 or newer**. Download an APK from this repository's [Releases](https://github.com/HaoweiLi97/mihon_img_upscale/releases):
+## Differences from upstream
 
-| Package | Devices |
-| :--- | :--- |
-| `app-arm64-v8a-release.apk` | Most modern phones and tablets; choose this package for NPU processing |
-| `app-armeabi-v7a-release.apk` | Older 32-bit ARM devices |
-| `app-x86-release.apk` | 32-bit x86 devices and emulators |
-| `app-x86_64-release.apk` | 64-bit x86 devices and emulators |
-| `app-universal-release.apk` | All architectures; larger download, suitable when unsure |
+- Separate package `app.mihon.upscale.se` and its own signing key, so it
+  installs side by side with upstream. Built without the Qualcomm QNN SDK.
+- **Redmi Pad SE profile** (optional, off by default): Real-ESRGAN
+  animevideov3 2×, Vulkan FP32, tile 128. The output size follows the
+  measured reader viewport. Pages already wide enough stay original, and
+  Webtoon segments keep their geometry.
+- **Error recovery**: the original page always stays readable. Transient
+  failures are retried once at most, and deliberate skips are remembered.
+- **Performance diagnostics** (opt-in): anonymous per-page timing CSV
+  (no titles or URLs) with memory and thermal samples.
+- Upstream CI release/website workflows, funding links and issue templates
+  were removed. The build workflow only runs when started manually.
 
-Starting with **1.3.17-beta.4**, this fork is installed as **Mihon Upscale** (`app.mihon.upscale`) with its own release signing key. It can coexist with upstream Mihon and earlier versions of this fork that used `app.mihon`.
+## Experimental (debug builds only)
 
-The first installation under the new package is a separate app. Export a backup from your old app and restore it in Mihon Upscale to migrate your library and supported settings, then select the appropriate storage folders. Keep the old app until you have checked the restored data. Future Mihon Upscale releases will reuse the new signing certificate and support in-place upgrades.
+- **ArtCNN C4F16 DS 2×** (MIT): a 12 340-parameter luma network converted
+  to ncnn. It is about 10× faster than sudo UltraCompact on this GPU, with
+  most of its visible benefit on the test pages. Not enabled in release builds,
+  because the real Webtoon reader showed memory growth and results that
+  arrived only after the page was displayed.
+- **Edge CPU sharpening**: fast, but no perceptible improvement on real pages.
 
-**Stable 1.3.17** consolidates the final beta changes. Install it directly over 1.3.17-beta.4: the package, signing key and data directory are unchanged.
+## Measured results (Redmi Pad SE, Vulkan FP32, tile 128)
 
-Release maintainers: [signing configuration and key backup](docs/release-signing.md).
+Inference time for one real 700×2000 Webtoon segment, upscaled 2× (warm
+median, on the device):
 
-## Cloud sync
+| Model | Time | Notes |
+|---|---:|---|
+| Real-ESRGAN animevideov3 | 97.8 s | single run |
+| sudo UltraCompact | 53.6–54.7 s | best text cleanup |
+| W2xEX Omni Mini V2 | 14.0 s | personal-use license, not bundled |
+| ACNet F8B4 HDN | 3.07 s | less visible benefit |
+| ArtCNN C4F16 DS | 5.05 s | best balance observed; debug only |
 
-Select OneDrive or WebDAV in **Settings → Remote sync → Cloud storage**, then connect and select a destination. Each service remembers its own destination. To connect OneDrive, sign in with Microsoft and grant access in your browser. See the [OneDrive setup guide](docs/onedrive-sync.md).
+Quality judgements come from an AI review of 3 private real pages on a
+computer display, not from a blind user study. Continuous neural upscaling
+while reading quickly was **not** achieved. See
+[PROJECT_STATUS.md](PROJECT_STATUS.md) for all numbers, limitations and
+known bugs.
 
-- Cloud sync stores chapter files. Choose library categories to download and upload their chapters automatically, or start a manual sync from a manga or chapter. Ordinary downloads outside the selected categories stay on the device.
-- On a new device, restore your Mihon backup to bring across your library, categories, and reading progress. Install the corresponding source extensions and connect to the same cloud account and destination for the chapter files.
-- New uploads use category and manga folders. When two titles resolve to the same folder, subsequent works receive a stable suffix. Removing a synced manga deletes files whose contents and versions can be verified. Replaced files and unverifiable legacy files stay in cloud storage.
+## Build
 
-## Image enhancement
-
-Enable **Image enhancement** in the reader settings, then select a processing backend, model, and scale. Separate options control the input processing resolution, the resolution above which enhancement is skipped, and the preload range.
-
-- Visible pages take priority over nearby preloaded pages.
-- Enhanced images are cached locally to avoid repeated processing; ink filter settings are included in cache identity.
-- Status labels distinguish queued work, model preparation, enhancement progress, saving, and completion.
-- NPU preparation or inference failure keeps the original image available for reading.
-
-### Processing backends
-
-| Backend | Details |
-| :--- | :--- |
-| **Vulkan GPU** | Supports the full model list below, with FP16, FP32, or BF16 precision |
-| **Qualcomm NPU** | Runs FP16 models through QNN / HTP; the packaged runtime covers HTP v69, v73, v75, v79, and v81 |
-| **MediaTek NPU** | Runs FP16 models through LiteRT / NeuroPilot on ARM64 MediaTek devices with Android 12 or newer |
-
-NPU models are prepared on the device on first use. Settings show preparation progress and offer a retry after failure. Prepared models persist in app-private storage across app restarts; clearing the enhanced-image cache does not remove them.
-
-NPU mode offers compatible models and scales only. INT8 / W8A16 models are no longer packaged. Selecting an NPU backend does not automatically switch to CPU or Vulkan on failure; select Vulkan explicitly to use the GPU.
-
-The MediaTek path has not yet been tested on MediaTek hardware; availability depends on the device and its system drivers. Qualcomm architecture coverage also does not imply that every device, firmware, and model combination has been verified.
-
-### Enhancement models
-
-The following table describes Vulkan support. NPU support is listed separately below.
-
-| Model | Scale | Author / project |
-| :--- | :---: | :--- |
-| Real-CUGAN SE | 2x / 3x / 4x | [Bilibili AI Lab](https://github.com/bilibili/ailab/tree/main/Real-CUGAN) |
-| Real-CUGAN Pro | 2x / 3x | [Bilibili AI Lab](https://github.com/bilibili/ailab/tree/main/Real-CUGAN) |
-| Real-CUGAN Nose | 2x | [Bilibili AI Lab](https://github.com/bilibili/ailab/tree/main/Real-CUGAN) |
-| Real-ESRGAN animevideov3 | 2x / 3x / 4x | [Xintao Wang et al.](https://github.com/xinntao/Real-ESRGAN) |
-| Real-ESRGAN general-x4v3 Photo | 2x | [Xintao Wang et al.](https://github.com/xinntao/Real-ESRGAN) |
-| Waifu2x / Waifu2x Fast | 2x | [nagadomi](https://github.com/nagadomi/waifu2x) |
-| W2xEX Universal Fast / Omni Mini V2 / Photo Small | 2x | AaronFeng753 · [Model files](https://huggingface.co/randomblock1/W2xEX-ESRGAN) |
-| AnimeJaNai v2 UltraCompact | 2x | the-database · [OpenModelDB](https://openmodeldb.info/models/2x-AnimeJaNai-v2-UltraCompact) |
-| sudo UltraCompact | 2x | sudo rm -rf / --no-preserve-root#8353 · [OpenModelDB](https://openmodeldb.info/models/2x-sudo-UltraCompact) |
-| SPAN NomosUni Photo | 2x | Philip Hofmann · [OpenModelDB](https://openmodeldb.info/models/2x-NomosUni-span-multijpg-ldl) |
-
-### NPU models
-
-Both Qualcomm and MediaTek backends use these 15 FP16 model variants:
-
-| Model | Scale | Variants |
-| :--- | :---: | :--- |
-| Real-ESRGAN animevideov3 | 2x | Standard |
-| Real-ESRGAN general-x4v3 Photo | 2x | Standard |
-| Real-CUGAN SE | 2x | No denoise, denoise 1 / 2 / 3, conservative |
-| Real-CUGAN Pro | 2x / 3x | No denoise, denoise 3, conservative |
-| W2xEX Photo Small | 2x | Standard |
-| SPAN NomosUni Photo | 2x | Standard |
-
-## Reader features
-
-Retains Mihon's library, categories, tracking, backups, local reading, and webtoon support, with additional book page turns, image enhancement, and ink filters.
-
-## Building locally
-
-Use the Gradle Wrapper and configure your Android SDK in the ignored `local.properties` file. By default, ncnn is loaded from `third_party/ncnn-20260113-android-vulkan` in the repository.
+Requirements: JDK 21, Android SDK platform `android-37.2`, build-tools 37.0.0,
+NDK `28.2.13676358` and `29.0.14206865`, CMake 3.22.1. ncnn is bundled in
+`third_party/`.
 
 ```sh
-# Release build
-./gradlew assembleRelease
-
-# GitHub distribution settings, with optional telemetry disabled
-./gradlew assembleRelease -Pdist=github -Pinclude-telemetry=false
+export JAVA_HOME=/path/to/jdk-21 ANDROID_HOME=/path/to/android-sdk
+./gradlew :app:assembleDebug -Pdist=local     # installs as app.mihon.upscale.se.dev
 ```
 
-NPU builds require additional model preparation. Model binaries and local SDK configuration are not committed to Git:
+A release build (`:app:assembleRelease`) needs your own signing key: copy
+`keystore.properties.example` to `keystore.properties`. More details are in
+[docs/build-se.md](docs/build-se.md) (Spanish) and [AGENTS.md](AGENTS.md).
 
-- **Qualcomm:** configure the matching QAIRT SDK and 15 FP16 DLCs. Contexts are compiled and cached on the device. See the [QNN model pipeline](tools/qnn/README.md).
-- **MediaTek:** export and configure 15 FP16 TFLite models. See [MediaTek build and compatibility details](docs/mediatek-npu.md).
-- **Comparison tools:** [NPU context preparation and inference benchmark](tools/npu-context-benchmark/README.md).
+## Installation and use
 
-## Credits and license
+Install the APK with `adb install` or a file manager (Android 8.0+). To
+enable enhancement, open the reader settings, then **Custom filter → Image
+enhancement**. Optionally choose **Redmi Pad SE → Automatic by resolution**.
+Turning **Image enhancement** off always returns to the original pages.
 
-Thanks to Mihon, Tachiyomi, ncnn, the image enhancement model authors, and all contributors. Models and third-party components retain their respective licenses and attribution requirements.
+## Documentation
 
-This project is distributed under the [Apache License 2.0](LICENSE), retaining the upstream copyright notices:
+- [PROJECT_STATUS.md](PROJECT_STATUS.md): handover, measurements, known bugs.
+- [CHANGELOG.md](CHANGELOG.md): fork milestones (above the inherited upstream log).
+- [AGENTS.md](AGENTS.md): architecture and rules for future (human or AI) contributors.
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): licenses of bundled code and model weights.
+- `docs/*-se.md`: per-phase technical reports (Spanish) with sanitized CSV data.
+
+## Credits
+
+- [Mihon](https://github.com/mihonapp/mihon) and Tachiyomi contributors.
+- [HaoweiLi97/mihon_img_upscale](https://github.com/HaoweiLi97/mihon_img_upscale),
+  the image-enhancement fork this project is based on.
+- [ncnn](https://github.com/Tencent/ncnn) (Tencent).
+- Model authors: Real-CUGAN (Bilibili AI Lab), Real-ESRGAN (Xintao Wang et
+  al.), waifu2x (nagadomi) and the nihui ncnn ports. Also sudo UltraCompact,
+  SPAN NomosUni (Philip Hofmann), ArtCNN (Artoriuz),
+  [Anime4KCPP](https://github.com/TianZerL/Anime4KCPP) (TianZerL) and Anime4K
+  (bloc97).
+
+## License
+
+Source code: [Apache License 2.0](LICENSE), unchanged from upstream:
 
 ```text
 Copyright © 2015 Javier Tomás
 Copyright © 2024 Mihon Open Source Project
 ```
 
-The project hosts no manga content and is not affiliated with third-party content providers.
+Bundled model weights and native libraries keep their own licenses. Some are
+**non-commercial** (sudo UltraCompact, CC BY-NC-SA 4.0); see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This project hosts no manga
+content and is not affiliated with Mihon or any content provider.

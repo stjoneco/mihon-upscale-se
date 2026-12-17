@@ -217,4 +217,4 @@ es la opción correcta.
   `assembleDebugAndroidTest` correctos.
 - [CSV](real-manhua-validation-se.csv): 31 filas de segmentos y 176 de
   lector, sin píxeles ni rutas al contenido. Imágenes, láminas y trazas en
-  `~/Descargas/mihon-se-2b1-evidencia-local.zip` (fuera de Git).
+  un archivo local privado (`mihon-se-2b1-evidencia-local.zip`), no publicado.
