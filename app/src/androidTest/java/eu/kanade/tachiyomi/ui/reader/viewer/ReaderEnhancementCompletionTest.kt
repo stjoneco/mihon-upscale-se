@@ -239,10 +239,68 @@ class ReaderEnhancementCompletionTest {
     }
 
     @Test
+    fun validateRealPages() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("realPages") == "true")
+        val input = File(context.cacheDir, "real-input")
+        val out = File(context.cacheDir, "real-validation").apply { mkdirs() }
+        val segmentsDir = File(context.cacheDir, "real-segments").apply { mkdirs() }
+        File(out, "segments.csv").bufferedWriter().use { csv ->
+            csv.appendLine("image,segment,trial,width,height,source_bytes,limit,decode_us,filter_us,encode_us,w95_bytes,decode_w95_us")
+            for (file in input.listFiles().orEmpty().sortedBy { it.name }) {
+                val bytes = file.readBytes()
+                val split = tachiyomi.core.common.util.system.ImageUtil.splitTallImageForReader(Buffer().write(bytes))
+                val parts = split ?: listOf(bytes)
+                parts.forEachIndexed { index, part ->
+                    val name = "${file.nameWithoutExtension}-${"%02d".format(index + 1)}"
+                    File(out, "$name.src").writeBytes(part)
+                    for (trial in 0..3) {
+                        val decodeAt = System.nanoTime()
+                        val decoded = requireNotNull(BitmapFactory.decodeByteArray(part, 0, part.size))
+                        val decodeUs = (System.nanoTime() - decodeAt) / 1000
+                        val limit = FastRestoration.limitReason(
+                            decoded.width, decoded.height, eu.kanade.tachiyomi.util.system.GLUtil.SAFE_TEXTURE_LIMIT,
+                            Runtime.getRuntime().maxMemory(),
+                        ) ?: if (!FastRestoration.supports(decoded)) "fast_color_or_alpha" else ""
+                        if (trial == 0 && split != null && limit.isEmpty()) File(segmentsDir, "$name.jpg").writeBytes(part)
+                        val filterAt = System.nanoTime()
+                        // Evaluated even when the reader would skip it, so the report can say what it avoided.
+                        val edge = FastRestoration.apply(decoded, recipe = FastRestoration.Recipe.EDGE) ?: decoded
+                        val filterUs = (System.nanoTime() - filterAt) / 1000
+                        try {
+                            val temp = File(out, "w95.tmp")
+                            val encodeAt = System.nanoTime()
+                            temp.outputStream().use { check(edge.compress(Bitmap.CompressFormat.WEBP_LOSSY, 95, it)) }
+                            val encodeUs = (System.nanoTime() - encodeAt) / 1000
+                            val backAt = System.nanoTime()
+                            BitmapFactory.decodeFile(temp.path)?.recycle()
+                            val backUs = (System.nanoTime() - backAt) / 1000
+                            csv.appendLine(
+                                "${file.name},${index + 1},$trial,${decoded.width},${decoded.height},${part.size},$limit," +
+                                    "$decodeUs,$filterUs,$encodeUs,${temp.length()},$backUs",
+                            )
+                            if (trial == 0) {
+                                temp.copyTo(File(out, "$name-w95.webp"), overwrite = true)
+                                File(out, "$name-edge.png").outputStream().use {
+                                    check(edge.compress(Bitmap.CompressFormat.PNG, 100, it))
+                                }
+                            }
+                            temp.delete()
+                        } finally {
+                            if (edge !== decoded) edge.recycle()
+                            decoded.recycle()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     fun benchmarkFastReader() {
         val args = InstrumentationRegistry.getArguments()
         val mode = args.getString("fastReader")
-        assumeTrue(mode in setOf("original", "fast", "sustained", "cached"))
+        assumeTrue(mode in setOf("original", "fast", "sustained", "cached", "realscroll"))
         val previousCodec = FastRestoration.codec
         val previousSwap = FastRestoration.swapDurationMs
         args.getString("fastCodec")?.let { key -> FastRestoration.codec = FastRestoration.Codec.entries.single { it.key == key } }
@@ -259,6 +317,14 @@ class ReaderEnhancementCompletionTest {
         val webtoon = if (perceptual) args.getString("webtoon") == "true" else height > 1000
         val enabled = mode != "original"
         val source = localSource ?: benchmarkSource(width, height, if (webtoon) "blur" else "jpeg")
+        // Real reader segments (private, from cache), cycled in order; every fifth bind goes back.
+        val segments = if (mode == "realscroll") {
+            File(context.cacheDir, "real-segments").listFiles().orEmpty().sortedBy { it.name }.map { it.readBytes() }
+        } else {
+            listOf(source)
+        }
+        require(segments.isNotEmpty())
+        val sourceOf = mutableMapOf(0 to segments[0])
         val suite = if (perceptual) "se-perceptual-reader" else "se-fast-reader"
         val output = File(
             context.cacheDir,
@@ -266,17 +332,22 @@ class ReaderEnhancementCompletionTest {
         ).apply { mkdirs() }
         val thermal = context.getSystemService(PowerManager::class.java)
         val preferences = Injekt.get<ReaderPreferences>()
-        val trials = if (mode == "sustained") 1 else 5
+        val trials = if (mode == "sustained" || mode == "realscroll") 1 else 5
         try { repeat(trials) { run ->
             try {
                 withReader(
                     beforeDisplay = { _, _ -> EnhancementDiagnostics.start(context, preferences, null, null) },
                     width = width, height = height, seMode = FastRestoration.PROFILE_MODE, webtoon = webtoon,
-                    sourceBytes = source, preserveNativeModel = true, enhanced = enabled,
+                    sourceBytes = segments[0], preserveNativeModel = true, enhanced = enabled,
                 ) { scenario, view, mangaId, chapterId, hash ->
                     assertEquals(FastRestoration.CACHE_KEY, hash)
                     val start = SystemClock.elapsedRealtime()
                     var page = 1
+                    var target = 1
+                    var drawnBefore = 0
+                    var framesBefore = 0
+                    var nextIndex = 1
+                    val diagnosticPage = mutableMapOf(0 to 1)
                     var heightBefore = 0
                     var anchor = 0
                     if (webtoon) scenario.onActivity {
@@ -292,13 +363,13 @@ class ReaderEnhancementCompletionTest {
                             val events = requireNotNull(EnhancementDiagnostics.snapshot()).events
                             check(events.none { it.stage == DiagnosticStage.INIT_STARTED || it.stage == DiagnosticStage.INFER_STARTED })
                             check(events.none { it.stage == DiagnosticStage.FAILED })
-                            events.any { event ->
-                                event.page == page && when {
+                            events.count { event ->
+                                event.page == target && when {
                                     enabled -> event.stage == DiagnosticStage.ENHANCED_DRAWN
                                     webtoon -> event.stage == DiagnosticStage.ORIGINAL_DRAWN
                                     else -> event.detail == "fixture_original_ready"
                                 }
-                            }
+                            } > drawnBefore
                         }
                         if (page == 1 && enabled) {
                             val events = requireNotNull(EnhancementDiagnostics.snapshot()).events
@@ -326,12 +397,25 @@ class ReaderEnhancementCompletionTest {
                         if (!enabled) assertTrue(!ImageEnhancer.hasRequest(mangaId, chapterId, 0))
                         if (mode == "cached") {
                             if (page >= 4) break
-                        } else if (mode != "sustained" || SystemClock.elapsedRealtime() - start >= 300_000) {
+                        } else if (mode !in setOf("sustained", "realscroll") || SystemClock.elapsedRealtime() - start >= 300_000) {
                             break
                         } else {
                             SystemClock.sleep((1500 - (SystemClock.elapsedRealtime() - start) % 1500).coerceAtLeast(0))
                         }
-                        val index = page++
+                        page++
+                        val revisit = mode == "realscroll" && page % 5 == 0
+                        val index = if (revisit) nextIndex - 3 else nextIndex++
+                        val bytes = sourceOf.getOrPut(index) { segments[index % segments.size] }
+                        target = diagnosticPage.getOrPut(index) { diagnosticPage.size + 1 }
+                        val before = requireNotNull(EnhancementDiagnostics.snapshot()).events.filter { it.page == target }
+                        drawnBefore = before.count { it.stage == DiagnosticStage.ENHANCED_DRAWN }
+                        // A revisit already has frames; wait for one of the new binding.
+                        framesBefore = before.count {
+                            it.stage == DiagnosticStage.ORIGINAL_DRAWN || it.stage == DiagnosticStage.ENHANCED_DRAWN
+                        }
+                        if (revisit) {
+                            EnhancementDiagnostics.trace(mangaId, chapterId, index, "")?.record(DiagnosticStage.INPUT, "fixture_revisit")
+                        }
                         if (mode == "cached") {
                             // A stored result for the next page: the viewer reads it instead of filtering.
                             val stored = requireNotNull(ImageEnhancementCache.getCachedImage(mangaId, chapterId, 0, hash))
@@ -339,7 +423,7 @@ class ReaderEnhancementCompletionTest {
                             stored.copyTo(temp, overwrite = true)
                             check(temp.renameTo(File(stored.parentFile, "${index}_$hash.webp")))
                         }
-                        val next = ReaderPage(index, stream = { source.inputStream() }).apply {
+                        val next = ReaderPage(index, stream = { bytes.inputStream() }).apply {
                             chapter = ReaderChapter(Chapter.create().copy(id = chapterId, mangaId = mangaId))
                             status = Page.State.Ready
                         }
@@ -348,12 +432,15 @@ class ReaderEnhancementCompletionTest {
                             view.readerPage = next
                             EnhancementDiagnostics.trace(mangaId, chapterId, index, "")
                                 ?.record(DiagnosticStage.INPUT, "fixture_bind")
-                            view.setImage(Buffer().write(source), false, ReaderPageImageView.Config(zoomDuration = 1), next.stream)
+                            view.setImage(Buffer().write(bytes), false, ReaderPageImageView.Config(zoomDuration = 1), next.stream)
                             view.onPageSelected(true)
                         }
                         if (webtoon) {
                             awaitReader(scenario, 10_000) {
-                                requireNotNull(EnhancementDiagnostics.snapshot()).events.any { it.page == page && it.stage == DiagnosticStage.ORIGINAL_DRAWN }
+                                requireNotNull(EnhancementDiagnostics.snapshot()).events.count {
+                                    it.page == target && it.stage in setOf(DiagnosticStage.ORIGINAL_DRAWN, DiagnosticStage.ENHANCED_DRAWN)
+                                } > framesBefore
+
                             }
                             scenario.onActivity {
                                 view.onPageSelected(true)
